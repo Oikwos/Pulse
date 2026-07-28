@@ -58,6 +58,61 @@ Env vars:
 
 Don't want to compile it yourself? Grab a binary for Linux, Windows, or macOS from the [Releases page](../../releases).
 
+## Docker
+
+Multi-arch images (`linux/amd64`, `linux/arm64`) are published to GitHub Container Registry on every tagged release:
+
+```
+docker run -d \
+  --name pulse \
+  -p 3939:3939 \
+  -v pulse-data:/data \
+  ghcr.io/athenox14/pulse:latest
+```
+
+Pinned tags (`:1.2.3`, `:1.2`, `:1`) are also published alongside `:latest`. Data (the SQLite file) lives under `/data`, which is where `PULSE_DB` points by default inside the container — mount a volume there to persist it across container restarts. Override `PULSE_ADDR` / `PULSE_DB` with `-e` if you need non-default values.
+
+Or with Docker Compose:
+
+```yaml
+services:
+  pulse:
+    image: ghcr.io/athenox14/pulse:latest
+    restart: unless-stopped
+    ports:
+      - "3939:3939"
+    volumes:
+      - pulse-data:/data
+
+volumes:
+  pulse-data:
+```
+
+To build the image yourself instead: `docker build -t pulse .`
+
+## Migrating from Uptime Kuma
+
+`scripts/migrate_from_uptime_kuma.py` reads monitors and notification channels straight out of Uptime Kuma's SQLite database (`kuma.db`) and recreates them in a running Pulse instance through its REST API. It only needs Python 3's standard library — no `pip install` required.
+
+1. Start Pulse (empty database is fine) and make sure it's reachable, e.g. `http://localhost:3939`.
+2. Locate Kuma's `kuma.db` — inside the official Docker image it's at `/app/data/kuma.db` in the `uptime-kuma` volume; copy it out with:
+   ```
+   docker cp uptime-kuma:/app/data/kuma.db ./kuma.db
+   ```
+3. Run the migration:
+   ```
+   python3 scripts/migrate_from_uptime_kuma.py --kuma-db ./kuma.db --pulse-url http://localhost:3939
+   ```
+   Add `--dry-run` first to preview what would be created without touching Pulse.
+
+What gets migrated:
+- Monitor types with a Pulse equivalent: `http`, `keyword`, `port` → `tcp`, `ping`, `dns`, `json-query` → `json`, along with interval/retries/timeout, active/paused state, upside-down mode, and (for HTTP-family monitors) method/headers/body/redirects.
+- Notification channels: webhook, Discord, Slack, Telegram — plus each monitor's links to them.
+
+What doesn't:
+- Heartbeat/uptime history — Pulse has no endpoint to backfill historical data, so migrated monitors start with a clean slate and begin building history from their next check.
+- Monitor types and notification providers Kuma supports but Pulse doesn't (Docker containers, push, monitor groups, Steam/Gamedig, database-specific monitors, MQTT, real browser, email, Gotify, ntfy, Pushover, etc.) are skipped, and listed in the script's summary output so you can recreate them manually if needed.
+
 ## API
 
 All request/response bodies are JSON. Base URL defaults to `http://localhost:3939`.
