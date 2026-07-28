@@ -98,6 +98,7 @@ pub struct Notification {
     pub id: String,
     pub name: String,
     #[serde(rename = "type")]
+    #[sqlx(rename = "type")]
     pub notif_type: String, // webhook, discord, slack, telegram
     pub config: String,     // json blob
     pub active: bool,
