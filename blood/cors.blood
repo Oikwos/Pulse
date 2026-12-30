@@ -1,0 +1,24 @@
+namespace pulse
+
+const VARY: str = "origin, access-control-request-method, access-control-request-headers"
+
+/// Équivalent de `CorsLayer::permissive()` : toute réponse l'annonce, tout OPTIONS est un prévol.
+fn cors(move r: http.Response) -> http.Response {
+    r.with_header("vary", VARY)
+        .with_header("access-control-allow-origin", "*")
+        .with_header("access-control-expose-headers", "*")
+}
+
+fn preflight() -> http.Response {
+    http.Response.empty(200)
+        .with_header("access-control-allow-origin", "*")
+        .with_header("vary", VARY)
+        .with_header("access-control-allow-methods", "*")
+        .with_header("access-control-allow-headers", "*")
+}
+
+/// 404 et 405 comme axum : corps vide, `allow` sans espaces.
+fn unmatched(answer: http.Response) -> http.Response {
+    let empty = http.Response.empty(answer.status)
+    if answer.header("allow") is .Some(a) { empty.with_header("allow", a.replace(", ", ",")) } else { empty }
+}

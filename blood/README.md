@@ -13,19 +13,31 @@ Mêmes variables que la version Rust : `PULSE_DB`, `PULSE_ADDR`.
 
 | | Rust | Blood |
 |---|---|---|
-| Lignes | 1171 | ~780 |
-| Mémoire après l'essai | 17 à 21 Mo | 15 Mo |
-| Compilation release à froid | ~1 min (dépendances comprises) | 25 s |
-| Recompilation après une ligne changée | non mesurée | 17 s |
+| Binaire release (octets) | 8 908 288 | 7 624 192 |
+| Lignes hors vides et commentaires (sans tests) | 1 047 | 1 679 |
+| Mémoire, 100 moniteurs TCP à 5 s (octets) | 12 587 008 | 38 912 000 |
+| Fils d'exécution | 10 | 136 |
 
-46 observations comparées (API REST, WebSocket, alertes) : 42 identiques. Écarts : message d'erreur TCP, IPv6 en plus
-dans la réponse DNS, horodatage, mémoire.
+## Parité vérifiée
 
-## Différences connues
+- Fuzzing différentiel de l'API : 8 graines de 1 500 requêtes, 11 023 comparées (statut, en-têtes, corps), 0 écart.
+  977 chemins refusés par le serveur HTTP de Blood ne sont pas comparés (voir plus bas).
+- WebSocket : poignée de main, `ping`, fermeture, battements identiques.
+- Comportement : 61 observations (vérifications, redirections, planification, charge, valeurs extrêmes), 7 écarts, tous ci-dessous.
 
-- 4 vérifications en parallèle au plus (Rust : une tâche par moniteur). Les essais répétés d'un moniteur en panne
-  occupent l'une de ces places.
-- Le planificateur relit la table des moniteurs chaque seconde.
-- WebSocket : les messages du client ne sont pas lus ; un client parti est retiré au premier envoi qui échoue.
-- Pas de CORS.
-- Non testé : Linux, charge (milliers de moniteurs), notifications Slack et Telegram réelles, base déjà remplie par la version Rust.
+Les harnais de comparaison ne sont pas dans le dépôt.
+
+## Écarts restants
+
+Imposés par Blood ou ses bibliothèques :
+
+- Chemins avec octets non ASCII, `%2F`, `%20` ou `%ff` : refusés ou routés autrement.
+- Requêtes des vérifications HTTP : `User-Agent: blood` et `Connection: close` en plus ; `Content-Type` ajouté quand il y a un corps.
+- Méthodes HTTP hors standard (`PURGE`, `post` en minuscules) envoyées en `GET`.
+- La base ne peut pas être ouverte par un autre programme pendant que le serveur tourne.
+- 128 vérifications en parallèle au plus (Rust : sans limite).
+
+Textes d'erreur système : ceux de Linux sont écrits en dur ; sous Windows, Rust affiche ceux de Windows.
+Erreurs TLS : texte différent (lu dans le code, non comparé).
+
+Non testé : Linux, HTTPS, milliers de moniteurs, Slack et Telegram réels, base déjà remplie par la version Rust.

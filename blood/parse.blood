@@ -1,0 +1,646 @@
+namespace pulse
+
+// Lecture d'un corps JSON avec les mêmes refus que axum + serde_json côté Rust :
+// même statut, même message, même ligne et colonne.
+
+@derive(Copy, Eq)
+pub enum Kind { Text, OptText, Int, OptInt, Flag, Any, List, Date }
+
+pub struct Spec { pub name: str, pub kind: Kind, pub required: bool }
+
+pub enum Arg {
+    Absent,
+    Null,
+    Text(str),
+    Int(i64),
+    Flag(bool),
+    List(Vec<str>),
+}
+
+pub struct Reject { pub status: u16, pub msg: str }
+
+pub struct Cursor { b: Vec<u8>, i: u64, depth: u64 }
+
+const SPACE: u8 = 32
+const QUOTE: u8 = 34
+const PLUS: u8 = 43
+const COMMA: u8 = 44
+const MINUS: u8 = 45
+const DOT: u8 = 46
+const ZERO: u8 = 48
+const NINE: u8 = 57
+const COLON: u8 = 58
+const OPEN: u8 = 91
+const BACKSLASH: u8 = 92
+const CLOSE: u8 = 93
+const BRACE: u8 = 123
+const UNBRACE: u8 = 125
+
+/// Octet courant, ou 0 à la fin.
+fn peek(c: Cursor) -> u8 {
+    if c.i < c.b.len() { c.b[c.i] } else { 0u8 }
+}
+
+fn at_end(c: Cursor) -> bool { c.i >= c.b.len() }
+
+fn skip_space(mut c: Cursor) {
+    while !at_end(c) {
+        let x = peek(c)
+        if x == SPACE || x == 10u8 || x == 9u8 || x == 13u8 { c.i += 1 } else { break }
+    }
+}
+
+fn place(c: Cursor, upto: u64) -> str {
+    let line: u64 = 1
+    let column: u64 = 0
+    for k in 0..upto {
+        if c.b[k] == 10u8 {
+            line += 1
+            column = 0
+        } else {
+            column += 1
+        }
+    }
+    "at line $line column $column"
+}
+
+fn text_of(status: u16, path: str, what: str, where_: str) -> Reject {
+    let kind = if status == 400u16 { "Failed to parse the request body as JSON" } else { "Failed to deserialize the JSON body into the target type" }
+    let prefix = if path.len() == 0 { "" } else { "$path: " }
+    Reject { status, msg: "$kind: $prefix$what $where_" }
+}
+
+/// Erreur de syntaxe sur l'octet suivant (`peek_error` de serde_json).
+fn bad_peek(c: Cursor, path: str, what: str) -> Reject {
+    text_of(400, path, what, place(c, std.num.min(c.i + 1, c.b.len())))
+}
+
+/// Erreur de syntaxe après les octets consommés.
+fn bad_here(c: Cursor, path: str, what: str) -> Reject {
+    text_of(400, path, what, place(c, c.i))
+}
+
+fn data(c: Cursor, path: str, what: str) -> Reject {
+    text_of(422, path, what, place(c, c.i))
+}
+
+fn hex(x: u8) -> Option<u64> {
+    let v = x.to_u64()
+    if v >= 48 && v <= 57 { return .Some(v - 48) }
+    if v >= 97 && v <= 102 { return .Some(v - 87) }
+    if v >= 65 && v <= 70 { return .Some(v - 55) }
+    .None
+}
+
+fn hex4(mut c: Cursor, path: str) -> u64 fails { Reject } {
+    let value: u64 = 0
+    for _ in 0..4 {
+        if at_end(c) { fail bad_here(c, path, "EOF while parsing a string") }
+        let digit = hex(peek(c))
+        c.i += 1
+        let .Some(d) = digit else { fail bad_here(c, path, "invalid escape") }
+        value = value * 16 + d
+    }
+    value
+}
+
+fn push_char(mut out: std.bytes.Bytes, code: u64) {
+    if code < 128 {
+        out.push_byte(code.to_u8())
+    } else if code < 2048 {
+        out.push_byte((192 + code / 64).to_u8())
+        out.push_byte((128 + code % 64).to_u8())
+    } else if code < 65536 {
+        out.push_byte((224 + code / 4096).to_u8())
+        out.push_byte((128 + (code / 64) % 64).to_u8())
+        out.push_byte((128 + code % 64).to_u8())
+    } else {
+        out.push_byte((240 + code / 262144).to_u8())
+        out.push_byte((128 + (code / 4096) % 64).to_u8())
+        out.push_byte((128 + (code / 64) % 64).to_u8())
+        out.push_byte((128 + code % 64).to_u8())
+    }
+}
+
+/// Le guillemet ouvrant est déjà consommé.
+fn string_body(mut c: Cursor, path: str) -> str fails { Reject } {
+    let out = std.bytes.Bytes.new()
+    while true {
+        if at_end(c) { fail bad_here(c, path, "EOF while parsing a string") }
+        let x = peek(c)
+        c.i += 1
+        if x == QUOTE { break }
+        if x < SPACE { fail bad_here(c, path, "control character (\\u0000-\\u001F) found while parsing a string") }
+        if x != BACKSLASH {
+            out.push_byte(x)
+            continue
+        }
+        if at_end(c) { fail bad_here(c, path, "EOF while parsing a string") }
+        let e = peek(c)
+        c.i += 1
+        match e {
+            34u8 | 92u8 | 47u8 => out.push_byte(e),
+            98u8 => out.push_byte(8u8),
+            102u8 => out.push_byte(12u8),
+            110u8 => out.push_byte(10u8),
+            114u8 => out.push_byte(13u8),
+            116u8 => out.push_byte(9u8),
+            117u8 => {
+                let code = hex4(mut c, path)?
+                if code >= 56320 && code <= 57343 { fail bad_here(c, path, "lone leading surrogate in hex escape") }
+                if code >= 55296 && code <= 56319 {
+                    if peek(c) != BACKSLASH { fail bad_here(c, path, "unexpected end of hex escape") }
+                    c.i += 1
+                    if peek(c) != 117u8 { fail bad_here(c, path, "unexpected end of hex escape") }
+                    c.i += 1
+                    let low = hex4(mut c, path)?
+                    if low < 56320 || low > 57343 { fail bad_here(c, path, "lone leading surrogate in hex escape") }
+                    code = 65536 + (code - 55296) * 1024 + (low - 56320)
+                }
+                push_char(mut out, code)
+            }
+            _ => fail bad_here(c, path, "invalid escape"),
+        }
+    }
+    let text = out.to_str() catch { _ => fail bad_here(c, path, "invalid unicode code point") }
+    text
+}
+
+fn digits(mut c: Cursor) -> u64 {
+    let n: u64 = 0
+    while peek(c) >= ZERO && peek(c) <= NINE {
+        c.i += 1
+        n += 1
+    }
+    n
+}
+
+pub struct Number { integer: bool, raw: str }
+
+fn number(mut c: Cursor, path: str) -> Number fails { Reject } {
+    let start = c.i
+    let integer = true
+    if peek(c) == MINUS { c.i += 1 }
+    if peek(c) == ZERO {
+        c.i += 1
+        if peek(c) >= ZERO && peek(c) <= NINE { fail bad_peek(c, path, "invalid number") }
+    } else if digits(mut c) == 0 {
+        if at_end(c) { fail bad_peek(c, path, "EOF while parsing a value") }
+        c.i += 1
+        fail bad_here(c, path, "invalid number")
+    }
+    if peek(c) == DOT {
+        integer = false
+        c.i += 1
+        if digits(mut c) == 0 {
+            if at_end(c) { fail bad_peek(c, path, "EOF while parsing a value") }
+            fail bad_peek(c, path, "invalid number")
+        }
+    }
+    if peek(c) == 101u8 || peek(c) == 69u8 {
+        integer = false
+        c.i += 1
+        if peek(c) == PLUS || peek(c) == MINUS { c.i += 1 }
+        if digits(mut c) == 0 {
+            if at_end(c) { fail bad_peek(c, path, "EOF while parsing a value") }
+            fail bad_peek(c, path, "invalid number")
+        }
+    }
+    let raw = std.bytes.Bytes.new()
+    for k in start..c.i { raw.push_byte(c.b[k]) }
+    let text = raw.to_str() ?? ""
+    let size = std.num.parse_f64(text) catch { _ => 0.0 }
+    if size > 1.7976931348623157e308 || size < -1.7976931348623157e308 { fail bad_here(c, path, "number out of range") }
+    Number { integer, raw: text }
+}
+
+fn ident(mut c: Cursor, path: str, rest: str) fails { Reject } {
+    for k in 0..rest.len() {
+        if at_end(c) { fail bad_here(c, path, "EOF while parsing a value") }
+        let x = peek(c)
+        c.i += 1
+        if x != rest.byte(k) { fail bad_here(c, path, "expected ident") }
+    }
+}
+
+/// `i64` comme le voit serde : `.None` si le nombre n'en est pas un.
+fn as_int(n: Number) -> Option<i64> {
+    if !n.integer || n.raw == "-0" { return .None }
+    let parsed: Option<i64> = try std.num.parse_i64(n.raw)
+    parsed
+}
+
+/// Un flottant tel que Rust l'affiche : jamais d'exposant, toujours un point.
+/// Un flottant tel que serde_json le cite : exposant sous 1e-5 et à partir de 1e16.
+fn rust_float(raw: str) -> str {
+    let f = std.num.parse_f64(raw) catch { _ => 0.0 }
+    let shown = "$f"
+    let sign = if shown.starts_with("-") { "-" } else { "" }
+    let parts = shown.replace("-", "").split("e")
+    let halves = parts[0].split(".")
+    let whole = halves[0].clone()
+    let frac = if halves.len() > 1 { halves[1].clone() } else { "" }
+    let exp: i64 = if parts.len() > 1 {
+        let tail = parts[1].replace("+", "")
+        let below = shown.contains("e-")
+        let size = std.num.parse_i64(tail) ?? 0
+        if below { 0 - size } else { size }
+    } else { 0 }
+    let figures = "$whole$frac"
+    let lead: u64 = 0
+    while lead + 1 < figures.len() && figures.byte(lead) == ZERO { lead += 1 }
+    let end = figures.len()
+    while end > lead + 1 && figures.byte(end - 1) == ZERO { end -= 1 }
+    if f == 0.0 { return "${sign}0.0" }
+    // position de la virgule comptée depuis le premier chiffre significatif
+    let point = whole.len().to_i64() + exp - lead.to_i64()
+    let count = end - lead
+    let out = sign.clone()
+    if point < -4 || point > 16 {
+        out.push_byte(figures.byte(lead))
+        if count > 1 {
+            out.push(".")
+            for k in (lead + 1)..end { out.push_byte(figures.byte(k)) }
+        }
+        let power = point - 1
+        out.push(if power < 0 { "e$power" } else { "e+$power" })
+    } else if point <= 0 {
+        out.push("0.")
+        for _ in 0..(0 - point).to_u64() { out.push("0") }
+        for k in lead..end { out.push_byte(figures.byte(k)) }
+    } else {
+        let place_of = point.to_u64()
+        for k in 0..std.num.max(count, place_of) {
+            if k == place_of { out.push(".") }
+            out.push_byte(if k < count { figures.byte(lead + k) } else { ZERO })
+        }
+        if count <= place_of { out.push(".0") }
+    }
+    out
+}
+
+fn debug_text(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for k in 0..s.len() {
+        let x = s.byte(k)
+        if x == QUOTE { out.push_str("\\\"") }
+        else if x == BACKSLASH { out.push_str("\\\\") }
+        else if x == 10u8 { out.push_str("\\n") }
+        else if x == 13u8 { out.push_str("\\r") }
+        else if x == 9u8 { out.push_str("\\t") }
+        else if x == 0u8 { out.push_str("\\0") }
+        else if x < SPACE || x == 127u8 {
+            out.push_str("\\u{")
+            let hi = x.to_u64() / 16
+            let lo = x.to_u64() % 16
+            let names = "0123456789abcdef"
+            if hi > 0 { out.push_byte(names.byte(hi)) }
+            out.push_byte(names.byte(lo))
+            out.push_str("}")
+        } else {
+            out.push_byte(x)
+        }
+    }
+    let inner = out.to_str() ?? ""
+    "\"$inner\""
+}
+
+/// La valeur présente n'a pas le type attendu : consomme ce que serde consomme, puis refuse.
+fn wrong_type(mut c: Cursor, path: str, expected: str) -> Reject fails { Reject } {
+    let x = peek(c)
+    let found = if x == 110u8 {
+        c.i += 1
+        ident(mut c, path, "ull")?
+        "null"
+    } else if x == 116u8 {
+        c.i += 1
+        ident(mut c, path, "rue")?
+        "boolean `true`"
+    } else if x == 102u8 {
+        c.i += 1
+        ident(mut c, path, "alse")?
+        "boolean `false`"
+    } else if x == MINUS || (x >= ZERO && x <= NINE) {
+        let n = number(mut c, path)?
+        if n.integer && n.raw != "-0" && fits_u64_or_i64(n.raw) {
+            "integer `${n.raw}`"
+        } else {
+            let shown = rust_float(n.raw)
+            "floating point `$shown`"
+        }
+    } else if x == QUOTE {
+        c.i += 1
+        let s = string_body(mut c, path)?
+        let quoted = debug_text(s)
+        "string $quoted"
+    } else if x == OPEN {
+        "sequence"
+    } else if x == BRACE {
+        "map"
+    } else {
+        fail bad_peek(c, path, "expected value")
+    }
+    data(c, path, "invalid type: $found, expected $expected")
+}
+
+fn fits_u64_or_i64(raw: str) -> bool {
+    if raw.starts_with("-") {
+        let parsed: Option<i64> = try std.num.parse_i64(raw)
+        parsed.is_some()
+    } else {
+        let parsed: Option<u64> = try std.num.parse_u64(raw)
+        parsed.is_some()
+    }
+}
+
+/// Une valeur quelconque, rendue sous la forme canonique de `serde_json::Value`
+/// (clés triées, dernière occurrence gagnante).
+fn any(mut c: Cursor, path: str) -> str fails { Reject } {
+    skip_space(mut c)
+    if at_end(c) { fail bad_peek(c, path, "EOF while parsing a value") }
+    let x = peek(c)
+    if x == 110u8 {
+        c.i += 1
+        ident(mut c, path, "ull")?
+        return "null"
+    }
+    if x == 116u8 {
+        c.i += 1
+        ident(mut c, path, "rue")?
+        return "true"
+    }
+    if x == 102u8 {
+        c.i += 1
+        ident(mut c, path, "alse")?
+        return "false"
+    }
+    if x == MINUS || (x >= ZERO && x <= NINE) {
+        let n = number(mut c, path)?
+        if n.integer && n.raw != "-0" && fits_u64_or_i64(n.raw) { return n.raw.clone() }
+        let f = std.num.parse_f64(n.raw) catch { _ => fail bad_here(c, path, "number out of range") }
+        let shown = "$f"
+        return if shown.contains(".") || shown.contains("e") { shown } else { "$shown.0" }
+    }
+    if x == QUOTE {
+        c.i += 1
+        let s = string_body(mut c, path)?
+        return std.json.encode(s)
+    }
+    if x != OPEN && x != BRACE { fail bad_peek(c, path, "expected value") }
+    c.depth += 1
+    if c.depth >= 128 { fail bad_peek(c, path, "recursion limit exceeded") }
+    c.i += 1
+    let items: Vec<str> = []
+    let keys: Vec<str> = []
+    let close = if x == OPEN { CLOSE } else { UNBRACE }
+    let eof = if x == OPEN { "EOF while parsing a list" } else { "EOF while parsing an object" }
+    let first = true
+    while true {
+        skip_space(mut c)
+        if at_end(c) { fail bad_peek(c, path, eof) }
+        if peek(c) == close { break }
+        if !first {
+            if peek(c) != COMMA {
+                fail bad_peek(c, path, if x == OPEN { "expected `,` or `]`" } else { "expected `,` or `}`" })
+            }
+            c.i += 1
+            skip_space(mut c)
+            if peek(c) == close { fail bad_peek(c, path, "trailing comma") }
+            if at_end(c) { fail bad_peek(c, path, "EOF while parsing a value") }
+        }
+        first = false
+        if x == BRACE {
+            if peek(c) != QUOTE { fail bad_peek(c, path, "key must be a string") }
+            c.i += 1
+            let key = string_body(mut c, path)?
+            colon(mut c, path)?
+            let inner = if path.len() == 0 { key.clone() } else { "$path.$key" }
+            let value = any(mut c, inner)?
+            let at = keys.len()
+            for k in 0..keys.len() {
+                if keys[k] == key { at = k }
+            }
+            if at < keys.len() {
+                items[at] = move value
+            } else {
+                keys.push(key)
+                items.push(value)
+            }
+        } else {
+            let n = items.len()
+            let value = any(mut c, "$path[$n]")?
+            items.push(value)
+        }
+    }
+    c.i += 1
+    c.depth -= 1
+    let out = std.bytes.Bytes.new()
+    if x == OPEN {
+        out.push_str("[")
+        for k in 0..items.len() {
+            if k > 0 { out.push_str(",") }
+            out.push_str(items[k])
+        }
+        out.push_str("]")
+    } else {
+        let order: Vec<str> = []
+        for key in keys { order.push(key.clone()) }
+        order.sort()
+        out.push_str("{")
+        let written: u64 = 0
+        for key in order {
+            for k in 0..keys.len() {
+                if keys[k] == key {
+                    if written > 0 { out.push_str(",") }
+                    out.push_str(std.json.encode(keys[k]))
+                    out.push_str(":")
+                    out.push_str(items[k])
+                    written += 1
+                }
+            }
+        }
+        out.push_str("}")
+    }
+    out.to_str() ?? ""
+}
+
+fn colon(mut c: Cursor, path: str) fails { Reject } {
+    skip_space(mut c)
+    if at_end(c) { fail bad_peek(c, path, "EOF while parsing an object") }
+    if peek(c) != COLON { fail bad_peek(c, path, "expected `:`") }
+    c.i += 1
+}
+
+fn expected(kind: Kind) -> str {
+    match kind {
+        .Text | .OptText | .Date => "a string",
+        .Int | .OptInt => "i64",
+        .Flag => "a boolean",
+        .List => "a sequence",
+        .Any => "any valid JSON value",
+    }
+}
+
+fn string_value(mut c: Cursor, path: str) -> str fails { Reject } {
+    if peek(c) != QUOTE { fail wrong_type(mut c, path, "a string")? }
+    c.i += 1
+    string_body(mut c, path)?
+}
+
+fn list(mut c: Cursor, path: str) -> Vec<str> fails { Reject } {
+    if peek(c) != OPEN { fail wrong_type(mut c, path, "a sequence")? }
+    c.i += 1
+    let out: Vec<str> = []
+    while true {
+        skip_space(mut c)
+        if at_end(c) { fail bad_peek(c, path, "EOF while parsing a list") }
+        if peek(c) == CLOSE { break }
+        if out.len() > 0 {
+            if peek(c) != COMMA { fail bad_peek(c, path, "expected `,` or `]`") }
+            c.i += 1
+            skip_space(mut c)
+            if peek(c) == CLOSE { fail bad_peek(c, path, "trailing comma") }
+        }
+        if at_end(c) { fail bad_peek(c, path, "EOF while parsing a value") }
+        let n = out.len()
+        let item = string_value(mut c, "$path[$n]")?
+        out.push(item)
+    }
+    c.i += 1
+    out
+}
+
+fn value(mut c: Cursor, path: str, kind: Kind) -> Arg fails { Reject } {
+    skip_space(mut c)
+    if at_end(c) { fail bad_peek(c, path, "EOF while parsing a value") }
+    let x = peek(c)
+    if (kind == .OptText || kind == .OptInt) && x == 110u8 {
+        c.i += 1
+        ident(mut c, path, "ull")?
+        return .Null
+    }
+    match kind {
+        .Text | .OptText => Arg.Text(string_value(mut c, path)?),
+        .Date => {
+            if x != QUOTE { fail wrong_type(mut c, path, "an RFC 3339 formatted date and time string")? }
+            let s = string_value(mut c, path)?
+            let utc = utc_text(s) catch { BadDate { why } => fail data(c, path, why) }
+            Arg.Text("${utc.replace("Z", "")}+00:00")
+        }
+        .Int | .OptInt => {
+            if x != MINUS && (x < ZERO || x > NINE) { fail wrong_type(mut c, path, "i64")? }
+            let n = number(mut c, path)?
+            if as_int(n) is .Some(v) { return Arg.Int(v) }
+            if n.integer && n.raw != "-0" && fits_u64_or_i64(n.raw) {
+                fail data(c, path, "invalid value: integer `${n.raw}`, expected i64")
+            }
+            let shown = rust_float(n.raw)
+            fail data(c, path, "invalid type: floating point `$shown`, expected i64")
+        }
+        .Flag => {
+            if x == 116u8 {
+                c.i += 1
+                ident(mut c, path, "rue")?
+                Arg.Flag(true)
+            } else if x == 102u8 {
+                c.i += 1
+                ident(mut c, path, "alse")?
+                Arg.Flag(false)
+            } else {
+                fail wrong_type(mut c, path, "a boolean")?
+            }
+        }
+        .Any => Arg.Text(any(mut c, path)?),
+        .List => Arg.List(list(mut c, path)?),
+    }
+}
+
+/// Lit une structure (objet, ou tableau dans l'ordre des champs comme serde l'accepte).
+/// Rend une valeur par champ déclaré.
+pub fn read_struct(move body: Vec<u8>, name: str, fields: [Spec]) -> Vec<Arg> fails { Reject } {
+    let c = Cursor { b: move body, i: 0, depth: 0 }
+    let args: Vec<Arg> = []
+    let seen: Vec<bool> = []
+    for _ in fields {
+        args.push(Arg.Absent)
+        seen.push(false)
+    }
+    skip_space(mut c)
+    if at_end(c) { fail bad_peek(c, "", "EOF while parsing a value") }
+    let count = fields.len()
+    if peek(c) == OPEN {
+        c.i += 1
+        let n: u64 = 0
+        while true {
+            skip_space(mut c)
+            if at_end(c) { fail bad_peek(c, "", "EOF while parsing a list") }
+            if peek(c) == CLOSE { break }
+            if n > 0 {
+                if peek(c) != COMMA { fail bad_peek(c, "", "expected `,` or `]`") }
+                c.i += 1
+                skip_space(mut c)
+                if peek(c) == CLOSE { fail bad_peek(c, "", "trailing comma") }
+            }
+            if n >= count { fail bad_peek(c, "", "trailing characters") }
+            let v = value(mut c, "[$n]", fields[n].kind)?
+            args[n] = move v
+            n += 1
+        }
+        c.i += 1
+        for k in n..count {
+            if fields[k].required { fail data(c, "", "invalid length $k, expected struct $name with $count elements") }
+        }
+        return args
+    }
+    if peek(c) != BRACE { fail wrong_type(mut c, "", "struct $name")? }
+    c.i += 1
+    let first = true
+    while true {
+        skip_space(mut c)
+        if at_end(c) { fail bad_peek(c, "", "EOF while parsing an object") }
+        if peek(c) == UNBRACE { break }
+        if !first {
+            if peek(c) != COMMA { fail bad_peek(c, "", "expected `,` or `}`") }
+            c.i += 1
+            skip_space(mut c)
+            if peek(c) == UNBRACE { fail bad_peek(c, "", "trailing comma") }
+            if at_end(c) { fail bad_peek(c, "", "EOF while parsing a value") }
+        }
+        first = false
+        if peek(c) != QUOTE { fail bad_peek(c, "", "key must be a string") }
+        c.i += 1
+        let key = string_body(mut c, "")?
+        let at = count
+        for k in 0..count {
+            if fields[k].name == key { at = k }
+        }
+        if at < count && seen[at] {
+            skip_space(mut c)
+            fail data(c, "", "duplicate field `$key`")
+        }
+        colon(mut c, "")?
+        if at < count {
+            let v = value(mut c, key, fields[at].kind)?
+            args[at] = move v
+            seen[at] = true
+        } else {
+            let _ = any(mut c, key)?
+        }
+    }
+    c.i += 1
+    for k in 0..count {
+        if fields[k].required && !seen[k] {
+            let missing = fields[k].name.clone()
+            fail data(c, "", "missing field `$missing`")
+        }
+    }
+    args
+}
+
+/// Même règle qu'axum : `application/json` ou `application/*+json`.
+pub fn is_json_type(header: Option<str>) -> bool {
+    let .Some(h) = header else { return false }
+    let parts = h.split(";")
+    let essence = std.text.ascii_lower_str(parts[0].trim())
+    essence == "application/json" || (essence.starts_with("application/") && essence.ends_with("+json"))
+}

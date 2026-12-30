@@ -34,8 +34,26 @@ test "sans url : hote et port" {
     assert has(build_embed(m, DOWN, "refused", .None, "t"), "Service URL", "db.internal:5432")
 }
 
-test "saisie : champs absents et renommage de type" {
-    let m = std.json.decode<MonitorInput>(r#"{"name":"a","type":"http"}"#)?
-    assert m.kind == "http"
-    assert m.interval_sec.is_none()
+fn refusal(body: str) -> str {
+    let fields: Vec<Spec> = [Spec { name: "name", kind: .Text, required: true }, Spec { name: "type", kind: .Text, required: true }]
+    try {
+        let _ = read_struct(std.bytes.of_str(body), "CreateMonitor", fields.view_of())?
+        "accepte"
+    } catch { Reject { msg, .. } => msg.clone() }
+}
+
+test "memes messages que serde_json" {
+    assert refusal(r#"{"name":"a","type":"http"}"#) == "accepte"
+    assert refusal(r#"{"name":"x"}"#) == "Failed to deserialize the JSON body into the target type: missing field `type` at line 1 column 12"
+    assert refusal("{") == "Failed to parse the request body as JSON: EOF while parsing an object at line 1 column 1"
+}
+
+fn date_of(text: str) -> str {
+    try { utc_text(text)? } catch { BadDate { why } => why.clone() }
+}
+
+test "memes dates que chrono" {
+    assert date_of("2027-01-01 00:00:00.5+02:00") == "2026-12-31T22:00:00.500Z"
+    assert date_of("2027-02-30T00:00:00Z") == "input is out of range"
+    assert date_of("2027-01-01") == "premature end of input"
 }

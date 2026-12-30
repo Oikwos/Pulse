@@ -1,20 +1,11 @@
 namespace pulse
 
-@derive(std.Json) pub struct Health { status: str, service: str }
+@derive(std.Json) pub struct Health { service: str, status: str }
 @derive(std.Json) pub struct Created { id: str }
 @derive(std.Json) pub struct Done { ok: bool }
 @derive(std.Json) pub struct Failure { error: str }
-@derive(std.Json) pub struct Uptime { uptime_24h: f64, uptime_7d: f64, uptime_30d: f64 }
+@derive(std.Json) pub struct Uptime { uptime_24h: f64, uptime_30d: f64, uptime_7d: f64 }
 @derive(sql.Row) pub struct Ratio { total: i64, up: i64 }
-
-@derive(std.Json)
-pub struct NotificationInput {
-    pub name: str,
-    @std.Json(rename: "type")
-    pub kind: str,
-    pub config: std.json.Value,
-    pub active: Option<bool>,
-}
 
 @derive(sql.Row, std.Json)
 pub struct Notification {
@@ -24,15 +15,6 @@ pub struct Notification {
     pub kind: str,
     pub config: str,
     pub active: bool,
-}
-
-@derive(std.Json)
-pub struct PageInput {
-    pub slug: str,
-    pub title: str,
-    pub description: Option<str>,
-    pub monitor_ids: Option<Vec<str>>,
-    pub published: Option<bool>,
 }
 
 @derive(sql.Row, std.Json)
@@ -46,34 +28,69 @@ pub struct Page {
 }
 
 @derive(std.Json) pub struct PageMonitor { id: str, name: str, status: i64 }
-@derive(std.Json) pub struct PageView { title: str, description: Option<str>, monitors: Vec<PageMonitor> }
-
-@derive(std.Json)
-pub struct WindowInput { title: str, monitor_ids: Vec<str>, start_time: str, end_time: str }
+@derive(std.Json) pub struct PageView { description: Option<str>, monitors: Vec<PageMonitor>, title: str }
 
 @derive(sql.Row, std.Json)
 pub struct Window { id: str, title: str, monitor_ids: str, start_time: str, end_time: str, active: bool }
 
 const NOTIFICATIONS: str = "SELECT id,name,type AS kind,config,active FROM notifications"
 
-fn release_jobs(move s: std.sync.Sink<str>) { std.sync.Sink.release(move s) }
+fn release_jobs(move s: std.sync.Sink<Order>) { std.sync.Sink.release(move s) }
 
 fn done() -> http.Response { http.Response.json(200, Done { ok: true }) }
 
 fn created(id: str) -> http.Response { http.Response.json(201, Created { id: id.clone() }) }
 
-fn bad(e: str) -> http.Response { http.Response.json(400, Failure { error: e.clone() }) }
+fn bad(e: str) -> http.Response { http.Response.json(400, Failure { error: db_text(e.clone()) }) }
 
 /// Exécute une écriture ; l'erreur SQL devient un 400, comme dans la version Rust.
 fn write(q: str, params: [sql.Val], then: http.Response) -> http.Response needs { sql.Db } {
     try { let _ = sql.exec(q, params)?; then } catch { e => bad("$e") }
 }
 
-fn monitor_params(m: MonitorInput, id: str) -> Vec<sql.Val> {
-    [sql.text(m.name), sql.text(m.kind), opt_text(m.url.clone()), opt_text(m.hostname.clone()), opt_int(m.port),
-     sql.int(m.interval_sec ?? 60), sql.int(m.retries ?? 0), sql.int(m.retry_interval_sec ?? 60), sql.int(m.timeout_sec ?? 30),
-     opt_text(m.keyword.clone()), opt_int(m.expected_status), opt_text(m.method.clone()), opt_text(m.headers.clone()), opt_text(m.body.clone()),
-     sql.bool(m.active ?? true), sql.bool(m.upside_down ?? false), sql.int(m.max_redirects ?? 10), opt_text(m.notification_ids.clone()), sql.text(id)]
+fn f(name: str, kind: Kind, required: bool) -> Spec { Spec { name: name.clone(), kind, required } }
+
+fn monitor_fields() -> Vec<Spec> {
+    [f("name", .Text, true), f("type", .Text, true), f("url", .OptText, false), f("hostname", .OptText, false), f("port", .OptInt, false),
+     f("interval_sec", .Int, false), f("retries", .Int, false), f("retry_interval_sec", .Int, false), f("timeout_sec", .Int, false),
+     f("keyword", .OptText, false), f("expected_status", .OptInt, false), f("method", .OptText, false), f("headers", .OptText, false),
+     f("body", .OptText, false), f("active", .Flag, false), f("upside_down", .Flag, false), f("max_redirects", .Int, false), f("notification_ids", .OptText, false)]
+}
+
+fn text_at(a: [Arg], k: u64) -> sql.Val {
+    if a[k] is .Text(s) { sql.text(s) } else { sql.null() }
+}
+
+fn int_at(a: [Arg], k: u64, fallback: Option<i64>) -> sql.Val {
+    if a[k] is .Int(n) { return sql.int(n) }
+    if fallback is .Some(n) { sql.int(n) } else { sql.null() }
+}
+
+fn flag_at(a: [Arg], k: u64, fallback: bool) -> sql.Val {
+    sql.bool(if a[k] is .Flag(b) { b } else { fallback })
+}
+
+fn list_at(a: [Arg], k: u64) -> str {
+    if a[k] is .List(v) { std.json.encode(v) } else { "[]" }
+}
+
+fn monitor_params(a: [Arg], id: str) -> Vec<sql.Val> {
+    [text_at(a, 0), text_at(a, 1), text_at(a, 2), text_at(a, 3), int_at(a, 4, .None),
+     int_at(a, 5, .Some(60)), int_at(a, 6, .Some(0)), int_at(a, 7, .Some(60)), int_at(a, 8, .Some(30)),
+     text_at(a, 9), int_at(a, 10, .None), text_at(a, 11), text_at(a, 12), text_at(a, 13),
+     flag_at(a, 14, true), flag_at(a, 15, false), int_at(a, 16, .Some(10)), text_at(a, 17), sql.text(id)]
+}
+
+fn text_reply(status: u16, move msg: str) -> http.Response {
+    http.Response.text(status, move msg).with_content_type("text/plain; charset=utf-8")
+}
+
+/// Corps JSON d'une requête, refusé avec les statuts et messages d'axum.
+fn input(req: http.Request, name: str, fields: [Spec]) -> Result<Vec<Arg>, http.Response> {
+    if !is_json_type(req.header("content-type")) {
+        return .Err(text_reply(415, "Expected request with `Content-Type: application/json`"))
+    }
+    try { .Ok(read_struct(req.body_bytes().to_vec(), name, fields)?) } catch { Reject { status, msg } => .Err(text_reply(status, msg.clone())) }
 }
 
 fn uptime(id: str, hours: i64) -> f64 needs { sql.Db } fails { sql.Error } {
@@ -83,7 +100,7 @@ fn uptime(id: str, hours: i64) -> f64 needs { sql.Db } fails { sql.Error } {
 
 fn status_page(slug: str) -> http.Response needs { sql.Db } fails { sql.Error } {
     let found = sql.query_opt<Page>("SELECT * FROM status_pages WHERE slug = ? AND published = 1", [sql.text(slug)])?
-    let .Some(page) = found else { return http.Response.status(404) }
+    let .Some(page) = found else { return http.Response.empty(404) }
     let ids = std.json.decode<Vec<str>>(page.monitor_ids) ?? []
     let monitors: Vec<PageMonitor> = []
     for id in ids {
@@ -92,7 +109,7 @@ fn status_page(slug: str) -> http.Response needs { sql.Db } fails { sql.Error } 
         let status = if last is .Some(p) { p.status } else { PENDING }
         monitors.push(PageMonitor { id: m.id.clone(), name: m.name.clone(), status })
     }
-    http.Response.json(200, PageView { title: page.title.clone(), description: page.description.clone(), monitors })
+    http.Response.json(200, PageView { description: page.description.clone(), monitors, title: page.title.clone() })
 }
 
 const HEALTH: u32 = 0
@@ -119,85 +136,107 @@ const WINDOW_NEW: u32 = 20
 const WINDOW_DEL: u32 = 21
 const SOCKET: u32 = 22
 
-fn route(req: http.Request, jobs: std.sync.Sink<str>) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+fn route(req: http.Request, jobs: std.sync.Sink<Order>) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
     let id = req.param(0) ?? ""
-    let body = req.body_bytes()
     match req.route_id {
-        0 => http.Response.json(200, Health { status: "ok", service: "pulse" })
+        0 => http.Response.json(200, Health { service: "pulse", status: "ok" })
         1 => http.Response.json(200, sql.query_as<Monitor>("$MONITOR_SELECT ORDER BY created_at DESC", [])?)
-        2 => {
-            let text = body.to_vec().to_str() ?? ""
-            let .Ok(input) = try std.json.decode<MonitorInput>(text) else { return http.Response.status(422) }
-            let new = new_id()
-            write("INSERT INTO monitors (name,type,url,hostname,port,interval_sec,retries,retry_interval_sec,timeout_sec,keyword,expected_status,method,headers,body,active,upside_down,max_redirects,notification_ids,id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", monitor_params(input, new), created(new))
+        2 => match input(req, "CreateMonitor", monitor_fields().view_of()) {
+            .Err(refusal) => move refusal,
+            .Ok(a) => {
+                let new = new_id()
+                let active = if a[14] is .Flag(b) { b } else { true }
+                let answer = write("INSERT INTO monitors (name,type,url,hostname,port,interval_sec,retries,retry_interval_sec,timeout_sec,keyword,expected_status,method,headers,body,active,upside_down,max_redirects,notification_ids,id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", monitor_params(a.view_of(), new), created(new))
+                if active && answer.status == 201 { order(jobs, Order.Start { id: new.clone() }) }
+                answer
+            }
         }
-        3 => if find_monitor(id)? is .Some(m) { http.Response.json(200, m) } else { http.Response.status(404) }
-        4 => {
-            let text = body.to_vec().to_str() ?? ""
-            let .Ok(input) = try std.json.decode<MonitorInput>(text) else { return http.Response.status(422) }
-            write("UPDATE monitors SET name=?,type=?,url=?,hostname=?,port=?,interval_sec=?,retries=?,retry_interval_sec=?,timeout_sec=?,keyword=?,expected_status=?,method=?,headers=?,body=?,active=?,upside_down=?,max_redirects=?,notification_ids=? WHERE id=?", monitor_params(input, id), done())
+        3 => if find_monitor(id)? is .Some(m) { http.Response.json(200, m) } else { http.Response.empty(404) }
+        4 => match input(req, "CreateMonitor", monitor_fields().view_of()) {
+            .Err(refusal) => move refusal,
+            .Ok(a) => {
+                let active = if a[14] is .Flag(b) { b } else { true }
+                let answer = write("UPDATE monitors SET name=?,type=?,url=?,hostname=?,port=?,interval_sec=?,retries=?,retry_interval_sec=?,timeout_sec=?,keyword=?,expected_status=?,method=?,headers=?,body=?,active=?,upside_down=?,max_redirects=?,notification_ids=? WHERE id=?", monitor_params(a.view_of(), id), done())
+                if answer.status == 200 { order(jobs, if active { Order.Start { id: id.clone() } } else { Order.Stop { id: id.clone() } }) }
+                answer
+            }
         }
         5 => {
             let _ = sql.exec("DELETE FROM monitors WHERE id = ?", [sql.text(id)])?
             let _ = sql.exec("DELETE FROM heartbeats WHERE monitor_id = ?", [sql.text(id)])?
+            order(jobs, Order.Stop { id: id.clone() })
             done()
         }
-        6 => write("UPDATE monitors SET active = 0 WHERE id = ?", [sql.text(id)], done())
+        6 => {
+            let answer = write("UPDATE monitors SET active = 0 WHERE id = ?", [sql.text(id)], done())
+            order(jobs, Order.Stop { id: id.clone() })
+            answer
+        }
         7 => {
             let _ = sql.exec("UPDATE monitors SET active = 1 WHERE id = ?", [sql.text(id)])?
-            let _ = jobs.try_send(id.clone())
+            order(jobs, Order.Start { id: id.clone() })
             done()
         }
-        8 => http.Response.json(200, sql.query_as<Heartbeat>("SELECT * FROM heartbeats WHERE monitor_id = ? ORDER BY time DESC LIMIT 200", [sql.text(id)])?)
-        9 => http.Response.json(200, Uptime { uptime_24h: uptime(id, 24)?, uptime_7d: uptime(id, 168)?, uptime_30d: uptime(id, 720)? })
+        8 => http.Response.json(200, sql.query_as<Heartbeat>("SELECT id,monitor_id,status,msg,ping_ms,important,replace(time,'+00:00','Z') AS time FROM heartbeats WHERE monitor_id = ? ORDER BY time DESC LIMIT 200", [sql.text(id)])?)
+        9 => http.Response.json(200, Uptime { uptime_24h: uptime(id, 24)?, uptime_30d: uptime(id, 720)?, uptime_7d: uptime(id, 168)? })
         10 => if find_monitor(id)? is .Some(_) {
-            let _ = jobs.try_send(id.clone())
+            order(jobs, Order.Force { id: id.clone() })
             done()
         } else {
-            http.Response.status(404)
+            http.Response.empty(404)
         }
         11 => http.Response.json(200, sql.query_as<Notification>(NOTIFICATIONS, [])?)
         12 | 14 => {
-            let text = body.to_vec().to_str() ?? ""
-            let .Ok(n) = try std.json.decode<NotificationInput>(text) else { return http.Response.status(422) }
-            let config = std.json.encode(n.config)
-            let active = sql.bool(n.active ?? true)
-            if req.route_id == NOTIF_NEW {
-                let new = new_id()
-                write("INSERT INTO notifications (name,type,config,active,id) VALUES (?,?,?,?,?)", [sql.text(n.name), sql.text(n.kind), sql.text(config), active, sql.text(new)], created(new))
-            } else {
-                write("UPDATE notifications SET name=?, type=?, config=?, active=? WHERE id=?", [sql.text(n.name), sql.text(n.kind), sql.text(config), active, sql.text(id)], done())
+            let fields: Vec<Spec> = [f("name", .Text, true), f("type", .Text, true), f("config", .Any, true), f("active", .Flag, false)]
+            match input(req, "CreateNotification", fields.view_of()) {
+                .Err(refusal) => move refusal,
+                .Ok(a) => {
+                    let new = new_id()
+                    if req.route_id == NOTIF_NEW {
+                        write("INSERT INTO notifications (name,type,config,active,id) VALUES (?,?,?,?,?)", [text_at(a.view_of(), 0), text_at(a.view_of(), 1), text_at(a.view_of(), 2), flag_at(a.view_of(), 3, true), sql.text(new)], created(new))
+                    } else {
+                        write("UPDATE notifications SET name=?, type=?, config=?, active=? WHERE id=?", [text_at(a.view_of(), 0), text_at(a.view_of(), 1), text_at(a.view_of(), 2), flag_at(a.view_of(), 3, true), sql.text(id)], done())
+                    }
+                }
             }
         }
         13 => {
             let found = sql.query_opt<Notification>("$NOTIFICATIONS WHERE id = ?", [sql.text(id)])?
-            if found is .Some(n) { http.Response.json(200, n) } else { http.Response.status(404) }
+            if found is .Some(n) { http.Response.json(200, n) } else { http.Response.empty(404) }
         }
         15 => write("DELETE FROM notifications WHERE id = ?", [sql.text(id)], done())
         16 => http.Response.json(200, sql.query_as<Page>("SELECT * FROM status_pages", [])?)
         17 => {
-            let text = body.to_vec().to_str() ?? ""
-            let .Ok(p) = try std.json.decode<PageInput>(text) else { return http.Response.status(422) }
-            let new = new_id()
-            let ids = std.json.encode(p.monitor_ids ?? [])
-            write("INSERT INTO status_pages (id,slug,title,description,monitor_ids,published) VALUES (?,?,?,?,?,?)", [sql.text(new), sql.text(p.slug), sql.text(p.title), opt_text(p.description.clone()), sql.text(ids), sql.bool(p.published ?? true)], created(new))
+            let fields: Vec<Spec> = [f("slug", .Text, true), f("title", .Text, true), f("description", .OptText, false), f("monitor_ids", .List, false), f("published", .Flag, false)]
+            match input(req, "CreateStatusPage", fields.view_of()) {
+                .Err(refusal) => move refusal,
+                .Ok(a) => {
+                    let new = new_id()
+                    let ids = list_at(a.view_of(), 3)
+                    write("INSERT INTO status_pages (id,slug,title,description,monitor_ids,published) VALUES (?,?,?,?,?,?)", [sql.text(new), text_at(a.view_of(), 0), text_at(a.view_of(), 1), text_at(a.view_of(), 2), sql.text(ids), flag_at(a.view_of(), 4, true)], created(new))
+                }
+            }
         }
         18 => status_page(id)?
-        19 => http.Response.json(200, sql.query_as<Window>("SELECT * FROM maintenance_windows", [])?)
+        19 => http.Response.json(200, sql.query_as<Window>("SELECT id,title,monitor_ids,replace(start_time,'+00:00','Z') AS start_time,replace(end_time,'+00:00','Z') AS end_time,active FROM maintenance_windows", [])?)
         20 => {
-            let text = body.to_vec().to_str() ?? ""
-            let .Ok(w) = try std.json.decode<WindowInput>(text) else { return http.Response.status(422) }
-            let new = new_id()
-            let ids = std.json.encode(w.monitor_ids)
-            write("INSERT INTO maintenance_windows (id,title,monitor_ids,start_time,end_time,active) VALUES (?,?,?,?,?,1)", [sql.text(new), sql.text(w.title), sql.text(ids), sql.text(w.start_time), sql.text(w.end_time)], created(new))
+            let fields: Vec<Spec> = [f("title", .Text, true), f("monitor_ids", .List, true), f("start_time", .Date, true), f("end_time", .Date, true)]
+            match input(req, "CreateMaintenance", fields.view_of()) {
+                .Err(refusal) => move refusal,
+                .Ok(a) => {
+                    let new = new_id()
+                    let ids = list_at(a.view_of(), 1)
+                    write("INSERT INTO maintenance_windows (id,title,monitor_ids,start_time,end_time,active) VALUES (?,?,?,?,?,1)", [sql.text(new), text_at(a.view_of(), 0), sql.text(ids), text_at(a.view_of(), 2), text_at(a.view_of(), 3)], created(new))
+                }
+            }
         }
         21 => write("DELETE FROM maintenance_windows WHERE id = ?", [sql.text(id)], done())
-        _ => http.Response.status(404)
+        _ => http.Response.empty(404)
     }
 }
 
-pub layer App.Pulse(move jobs: std.sync.Sink<str>): http.App needs { sql.Db, std.sys.Random } {
-    let sink: std.sync.Sink<str> = move jobs
+pub layer App.Pulse(move jobs: std.sync.Sink<Order>): http.App needs { sql.Db, std.sys.Random } {
+    let sink: std.sync.Sink<Order> = move jobs
     defer release_jobs(move sink)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -227,7 +266,22 @@ pub layer App.Pulse(move jobs: std.sync.Sink<str>): http.App needs { sql.Db, std
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        if http.unmatched_response(req) is .Some(answer) { return answer }
-        try { route(req, sink)? } catch { e => http.Response.json(500, Failure { error: "$e" }) }
+        if req.method() == .Options {
+            let answer = preflight()
+            let known = http.unmatched_response(req)
+            if known is .Some(k) {
+                if k.header("allow") is .Some(a) { return answer.with_header("allow", a.replace(", OPTIONS", "").replace(", ", ",")) }
+            }
+            return answer
+        }
+        if http.unmatched_response(req) is .Some(answer) { return cors(unmatched(answer)) }
+        cors(try { route(req, sink)? } catch { e => http.Response.json(500, Failure { error: db_text("$e") }) })
     }
 }
+
+/// Le seul doublon possible est le slug d'une page : même texte que sqlx.
+fn db_text(move why: str) -> str {
+    if why == "Error.UniqueViolation" { "error returned from database: (code: 2067) UNIQUE constraint failed: status_pages.slug" } else { why }
+}
+
+fn order(jobs: std.sync.Sink<Order>, move o: Order) { let _ = jobs.try_send(move o) }

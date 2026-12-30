@@ -1,0 +1,223 @@
+namespace pulse
+
+// Dates comme chrono côté Rust : `DateTime<FixedOffset>::from_str` (forme « relâchée »),
+// converties en UTC. Mêmes acceptations, mêmes messages d'erreur, même texte rendu.
+
+pub struct BadDate { pub why: str }
+
+struct Scan { s: str, i: u64 }
+
+const SHORT: str = "premature end of input"
+const INVALID: str = "input contains invalid characters"
+const RANGE: str = "input is out of range"
+
+fn byte_at(c: Scan, k: u64) -> u8 {
+    if c.i + k < c.s.len() { c.s.byte(c.i + k) } else { 0u8 }
+}
+
+fn space_width(c: Scan) -> u64 {
+    let x = byte_at(c, 0)
+    if x == 32u8 || (x >= 9u8 && x <= 13u8) { return 1 }
+    if x == 194u8 && (byte_at(c, 1) == 133u8 || byte_at(c, 1) == 160u8) { return 2 }
+    let y = byte_at(c, 1)
+    let z = byte_at(c, 2)
+    if x == 226u8 && y == 128u8 && ((z >= 128u8 && z <= 138u8) || z == 168u8 || z == 169u8 || z == 175u8) { return 3 }
+    if (x == 226u8 && y == 129u8 && z == 159u8) || (x == 227u8 && y == 128u8 && z == 128u8) || (x == 225u8 && y == 154u8 && z == 128u8) { return 3 }
+    0
+}
+
+fn trim(mut c: Scan) {
+    while c.i < c.s.len() {
+        let w = space_width(c)
+        if w == 0 { break }
+        c.i += w
+    }
+}
+
+fn is_digit(x: u8) -> bool { x >= 48u8 && x <= 57u8 }
+
+/// De 1 à `max` chiffres.
+fn digits_of(mut c: Scan, max: u64) -> i64 fails { BadDate } {
+    if c.i >= c.s.len() { fail BadDate { why: SHORT } }
+    if !is_digit(byte_at(c, 0)) { fail BadDate { why: INVALID } }
+    let value: i64 = 0
+    let n: u64 = 0
+    while n < max && is_digit(byte_at(c, 0)) {
+        if value > 900000000000000000 { fail BadDate { why: RANGE } }
+        value = value * 10 + (byte_at(c, 0).to_u64().to_i64() - 48)
+        c.i += 1
+        n += 1
+    }
+    value
+}
+
+fn literal(mut c: Scan, x: u8) fails { BadDate } {
+    trim(mut c)
+    if c.i >= c.s.len() { fail BadDate { why: SHORT } }
+    if byte_at(c, 0) != x { fail BadDate { why: INVALID } }
+    c.i += 1
+}
+
+fn field(mut c: Scan, max: u64, low: i64, high: i64) -> i64 fails { BadDate } {
+    trim(mut c)
+    let value = digits_of(mut c, max)?
+    if value < low || value > high { fail BadDate { why: RANGE } }
+    value
+}
+
+fn year_field(mut c: Scan) -> i64 fails { BadDate } {
+    trim(mut c)
+    let value = if byte_at(c, 0) == 45u8 {
+        c.i += 1
+        0 - digits_of(mut c, 99)?
+    } else if byte_at(c, 0) == 43u8 {
+        c.i += 1
+        digits_of(mut c, 99)?
+    } else {
+        digits_of(mut c, 4)?
+    }
+    if value < -2147483648 || value > 2147483647 { fail BadDate { why: RANGE } }
+    value
+}
+
+fn two(mut c: Scan) -> (u8, u8) fails { BadDate } {
+    if c.i + 2 > c.s.len() { fail BadDate { why: SHORT } }
+    (byte_at(c, 0), byte_at(c, 1))
+}
+
+/// Décalage en secondes : `Z`, `UTC`, ou signe + heures + minutes obligatoires.
+fn offset(mut c: Scan) -> i64 fails { BadDate } {
+    let x = byte_at(c, 0)
+    if c.i + 3 <= c.s.len() && (x == 85u8 || x == 117u8) && (byte_at(c, 1) == 84u8 || byte_at(c, 1) == 116u8) && (byte_at(c, 2) == 67u8 || byte_at(c, 2) == 99u8) {
+        c.i += 3
+        return 0
+    }
+    if x == 90u8 || x == 122u8 {
+        c.i += 1
+        return 0
+    }
+    if c.i >= c.s.len() { fail BadDate { why: SHORT } }
+    let negative = if x == 43u8 {
+        c.i += 1
+        false
+    } else if x == 45u8 {
+        c.i += 1
+        true
+    } else if x == 226u8 && byte_at(c, 1) == 136u8 && byte_at(c, 2) == 146u8 {
+        c.i += 3
+        true
+    } else {
+        fail BadDate { why: INVALID }
+    }
+    let (h1, h2) = two(mut c)?
+    if !is_digit(h1) || !is_digit(h2) { fail BadDate { why: INVALID } }
+    let hours = (h1.to_u64() - 48) * 10 + (h2.to_u64() - 48)
+    c.i += 2
+    while c.i < c.s.len() {
+        if byte_at(c, 0) == 58u8 { c.i += 1 } else {
+            let w = space_width(c)
+            if w == 0 { break }
+            c.i += w
+        }
+    }
+    let (m1, m2) = two(mut c)?
+    if m1 >= 54u8 && m1 <= 57u8 && is_digit(m2) { fail BadDate { why: RANGE } }
+    if m1 < 48u8 || m1 > 53u8 || !is_digit(m2) { fail BadDate { why: INVALID } }
+    let minutes = (m1.to_u64() - 48) * 10 + (m2.to_u64() - 48)
+    c.i += 2
+    let total = (hours * 3600 + minutes * 60).to_i64()
+    if negative { 0 - total } else { total }
+}
+
+fn leap_year(y: i64) -> bool { y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) }
+
+fn month_days(y: i64, m: i64) -> i64 {
+    if m == 2 { return if leap_year(y) { 29 } else { 28 } }
+    if m == 4 || m == 6 || m == 9 || m == 11 { 30 } else { 31 }
+}
+
+fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b != 0 && a < 0 { q - 1 } else { q }
+}
+
+/// Jours depuis 1970-01-01 (calendrier grégorien prolongé).
+fn days_of(y: i64, m: i64, d: i64) -> i64 {
+    let year = if m <= 2 { y - 1 } else { y }
+    let era = floor_div(year, 400)
+    let yoe = year - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+fn civil_of(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468
+    let era = floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    (yoe + era * 400 + (if m <= 2 { 1 } else { 0 }), m, d)
+}
+
+fn pad(value: i64, width: u64) -> str {
+    let text = "$value"
+    let out = ""
+    for _ in text.len()..width { out.push("0") }
+    out.push(text)
+    out
+}
+
+/// Texte UTC avec `Z` ; fraction sur 0, 3, 6 ou 9 chiffres.
+pub fn utc_text(text: str) -> str fails { BadDate } {
+    let c = Scan { s: text.clone(), i: 0 }
+    let year = year_field(mut c)?
+    literal(mut c, 45u8)?
+    let month = field(mut c, 2, 1, 12)?
+    literal(mut c, 45u8)?
+    let day = field(mut c, 2, 1, 31)?
+    if c.i >= c.s.len() { fail BadDate { why: SHORT } }
+    let sep = byte_at(c, 0)
+    if sep != 84u8 && sep != 116u8 && sep != 32u8 { fail BadDate { why: INVALID } }
+    c.i += 1
+    let hour = field(mut c, 2, 0, 23)?
+    literal(mut c, 58u8)?
+    let minute = field(mut c, 2, 0, 59)?
+    literal(mut c, 58u8)?
+    let second = field(mut c, 2, 0, 60)?
+    let nanos: i64 = 0
+    if byte_at(c, 0) == 46u8 {
+        c.i += 1
+        let start = c.i
+        nanos = digits_of(mut c, 9)?
+        for _ in (c.i - start)..9 { nanos = nanos * 10 }
+        while is_digit(byte_at(c, 0)) { c.i += 1 }
+    }
+    trim(mut c)
+    let shift = offset(mut c)?
+    trim(mut c)
+    if c.i < c.s.len() { fail BadDate { why: "trailing input" } }
+    if year < -262143 || year > 262142 || day > month_days(year, month) { fail BadDate { why: RANGE } }
+    if shift >= 86400 || shift <= -86400 { fail BadDate { why: RANGE } }
+    let leap = second == 60
+    let at = days_of(year, month, day) * 86400 + hour * 3600 + minute * 60 + (if leap { 59 } else { second }) - shift
+    let days = floor_div(at, 86400)
+    let left = at - days * 86400
+    let (y, m, d) = civil_of(days)
+    let shown = if leap { 60 } else { left % 60 }
+    let years = if y >= 0 && y <= 9999 { pad(y, 4) } else if y < 0 { "-${pad(0 - y, 4)}" } else { "+$y" }
+    let fraction = if nanos == 0 {
+        ""
+    } else if nanos % 1000000 == 0 {
+        ".${pad(nanos / 1000000, 3)}"
+    } else if nanos % 1000 == 0 {
+        ".${pad(nanos / 1000, 6)}"
+    } else {
+        ".${pad(nanos, 9)}"
+    }
+    "$years-${pad(m, 2)}-${pad(d, 2)}T${pad(left / 3600, 2)}:${pad(left / 60 % 60, 2)}:${pad(shown, 2)}${fraction}Z"
+}

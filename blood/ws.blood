@@ -5,33 +5,66 @@ pub enum Signal {
     Beat { text: str },
 }
 
-/// Seul propriétaire des connexions WebSocket : il les reçoit et leur diffuse les battements.
-/// ponytail: les messages du client (ping, fermeture) ne sont pas lus ; un client parti est
-/// retiré au premier envoi qui échoue.
+/// Répond à ce que le client a envoyé ; `false` quand la connexion est finie.
+fn serve_client(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    if (std.sys.Net.readable(fd) catch { _ => 0 }) == 0 { return true }
+    let into = std.bytes.Bytes.new()
+    let got = std.sys.Net.recv(fd, mut into) catch { _ => 0 }
+    if got == 0 { return false }
+    match http.ws_decode_frame(into.view_of(), 65536) {
+        http.WsDecoded.Frame { frame, .. } => {
+            let opcode = frame.opcode
+            let payload = frame.payload.view_of()
+            if opcode == 9u8 {
+                let pong = http.ws_encode_frame(true, 10, payload, .None)
+                let _ = try std.sys.Net.send(fd, pong.view_of())
+            }
+            if opcode == 8u8 {
+                let bye = http.ws_encode_frame(true, 8, payload, .None)
+                let _ = try std.sys.Net.send(fd, bye.view_of())
+                return false
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+/// Seul propriétaire des connexions WebSocket : il les reçoit, leur diffuse les battements
+/// et, dix fois par seconde, lit leurs `ping` et fermetures.
 pub fn broadcast(feed: std.sync.Channel<Signal>) needs { std.sys.Net } {
     let clients: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
     while true {
-        let .Ok(signal) = try feed.recv() else { break }
-        match move signal {
-            Signal.Join { fd } => clients.push_linear(move fd),
-            Signal.Beat { text } => {
-                let frame = http.ws_encode_frame(true, 1, std.bytes.of_str(text).view_of(), .None)
-                let kept: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
-                for fd in move clients {
-                    if (try std.sys.Net.send(fd, frame.view_of())) is .Ok(_) {
-                        kept.push_linear(move fd)
-                    } else {
-                        std.sys.Net.close_quiet(move fd)
-                    }
-                }
-                clients = move kept
-            }
+        let frame: Option<std.bytes.Bytes> = .None
+        match move feed.recv_timeout(100000000) {
+            .Ok(signal) => match move signal {
+                Signal.Join { fd } => clients.push_linear(move fd),
+                Signal.Beat { text } => frame = .Some(http.ws_encode_frame(true, 1, std.bytes.of_str(text).view_of(), .None)),
+            },
+            .Err(e) => if e is .Closed { break },
         }
+        let kept: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        for fd in move clients {
+            let alive = serve_client(fd)
+            let sent = if alive && frame is .Some(f) { (try std.sys.Net.send(fd, f.view_of())) is .Ok(_) } else { alive }
+            if sent { kept.push_linear(move fd) } else { std.sys.Net.close_quiet(move fd) }
+        }
+        clients = move kept
     }
     for fd in move clients { std.sys.Net.close_quiet(move fd) }
 }
 
 fn release_signals(move s: std.sync.Sink<Signal>) { std.sync.Sink.release(move s) }
+
+fn says(req: http.Request, name: str, wanted: str, whole: bool) -> bool {
+    let .Some(v) = req.header(name) else { return false }
+    let low = std.text.ascii_lower_str(v)
+    if whole { low == wanted } else { low.contains(wanted) }
+}
+
+fn refuse(why: str) -> http.Outcome {
+    http.Outcome.Reply(cors(http.Response.text(400, why.clone()).with_content_type("text/plain; charset=utf-8")))
+}
 
 /// L'API, plus la montée en WebSocket sur `/ws`.
 pub layer App.Live(move feed: std.sync.Sink<Signal>): http.Exchange needs { http.App, std.sys.Net } {
@@ -44,11 +77,18 @@ pub layer App.Live(move feed: std.sync.Sink<Signal>): http.Exchange needs { http
 
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if req.route_id != SOCKET { return http.Outcome.Reply(http.App.handle(mut req)) }
-        let .Some(key) = req.header("Sec-WebSocket-Key") else { return http.Outcome.Reply(http.Response.status(400)) }
+        // mêmes contrôles, dans le même ordre, et mêmes textes qu'axum
+        if !says(req, "connection", "upgrade", false) { return refuse("Connection header did not include 'upgrade'") }
+        if !says(req, "upgrade", "websocket", true) { return refuse("`Upgrade` header did not include 'websocket'") }
+        if !says(req, "sec-websocket-version", "13", true) { return refuse("`Sec-WebSocket-Version` header did not include '13'") }
+        let .Some(key) = req.header("Sec-WebSocket-Key") else { return refuse("`Sec-WebSocket-Key` header missing") }
         let head = http.ResponseHead.new(101)
-        let _ = try head.headers.set("Upgrade", "websocket")
-        let _ = try head.headers.set("Connection", "Upgrade")
-        let _ = try head.headers.set("Sec-WebSocket-Accept", http.websocket_accept_key(key))
+        let _ = try head.headers.set("connection", "upgrade")
+        let _ = try head.headers.set("upgrade", "websocket")
+        let _ = try head.headers.set("sec-websocket-accept", http.websocket_accept_key(key))
+        let _ = try head.headers.set("vary", VARY)
+        let _ = try head.headers.set("access-control-allow-origin", "*")
+        let _ = try head.headers.set("access-control-expose-headers", "*")
         http.Outcome.Upgrade { head: move head }
     }
 

@@ -1,0 +1,93 @@
+namespace pulse
+
+// Planification identique à la version Rust (une tâche par moniteur) : vérification
+// immédiate à la création et à la reprise, intervalle compté après la vérification,
+// résultat jeté si le moniteur a été modifié, mis en pause ou supprimé entre-temps.
+
+pub enum Order {
+    Start { id: str },
+    Stop { id: str },
+    Force { id: str },
+    /// `epoch` 0 : vérification demandée à la main, hors planification.
+    Done { id: str, epoch: u64, attempt: i64, up: bool, msg: str, ping: i64, attempts: i64, retry: i64, every: i64 },
+}
+
+pub enum Job {
+    Probe { id: str, epoch: u64, attempt: i64 },
+    Alert { id: str, status: i64, msg: str, ping: Option<i64> },
+}
+
+struct Pending { at: u64, id: str, epoch: u64, attempt: i64 }
+
+pub struct Plan { live: Map<str, u64>, later: Vec<Pending>, epochs: u64 }
+
+/// Secondes en millisecondes, bornées pour ne jamais déborder (dix ans au plus).
+pub fn millis(secs: i64) -> u64 { std.num.clamp(secs, 1, 315360000).to_u64() * 1000 }
+
+fn start(mut plan: Plan, id: str, at: u64) {
+    plan.epochs += 1
+    plan.live.insert(id.clone(), plan.epochs)
+    plan.later.push(Pending { at, id: id.clone(), epoch: plan.epochs, attempt: 1 })
+}
+
+fn current(plan: Plan, id: str, epoch: u64) -> bool {
+    epoch == 0 || (plan.live.lookup(id) ?? 0) == epoch
+}
+
+fn release_jobs_sink(move s: std.sync.Sink<Job>) { std.sync.Sink.release(move s) }
+
+/// Applique un ordre ; un résultat final est enregistré ici, donc dans l'ordre des arrivées.
+fn apply(mut plan: Plan, move order: Order, now: u64, jobs: std.sync.Sink<Job>, feed: std.sync.Sink<Signal>) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Net } fails { sql.Error } {
+    match move order {
+        .Start { id } => start(mut plan, id, now),
+        .Stop { id } => { let _ = plan.live.remove(id) }
+        .Force { id } => plan.later.push(Pending { at: now, id, epoch: 0, attempt: 1 }),
+        .Done { id, epoch, attempt, up, msg, ping, attempts, retry, every } => {
+            if !current(plan, id, epoch) { return }
+            if !up && attempt < attempts {
+                plan.later.push(Pending { at: now + millis(retry), id, epoch, attempt: attempt + 1 })
+                return
+            }
+            record(id, up, msg, ping, jobs, feed)?
+            if epoch != 0 { plan.later.push(Pending { at: now + millis(every), id, epoch, attempt: 1 }) }
+        }
+    }
+}
+
+fn dispatch_due(mut plan: Plan, now: u64, jobs: std.sync.Sink<Job>) {
+    let waiting: Vec<Pending> = []
+    for p in plan.later {
+        if !current(plan, p.id, p.epoch) { continue }
+        if p.at <= now {
+            let _ = jobs.try_send(Job.Probe { id: p.id.clone(), epoch: p.epoch, attempt: p.attempt })
+        } else {
+            waiting.push(Pending { at: p.at, id: p.id.clone(), epoch: p.epoch, attempt: p.attempt })
+        }
+    }
+    plan.later = move waiting
+}
+
+/// ponytail: parcourt toutes les échéances à chaque ordre ; tas si des milliers de moniteurs.
+pub fn planner(orders: std.sync.Channel<Order>, move jobs: std.sync.Sink<Job>, move feed: std.sync.Sink<Signal>) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net } {
+    let plan = Plan { live: Map.new(), later: [], epochs: 0 }
+    let timer = std.time.Timer.start()
+    // Au démarrage, les premiers passages sont étalés au hasard sur l'intervalle.
+    try {
+        for m in sql.query_as<Due>("SELECT id, interval_sec FROM monitors WHERE active = 1", [])? {
+            let spread = new_id()
+            let seed = spread.byte(0).to_u64() * 65536 + spread.byte(1).to_u64() * 256 + spread.byte(2).to_u64()
+            start(mut plan, m.id, seed * 7919 % millis(m.interval_sec))
+        }
+    } catch { _ => std.sys.Stdio.eprintln("planificateur : lecture initiale impossible") }
+    while true {
+        match move orders.recv_timeout(50000000) {
+            .Ok(order) => try { apply(mut plan, move order, timer.elapsed_ms(), jobs, feed)? } catch { _ => std.sys.Stdio.eprintln("verification: enregistrement impossible") },
+            .Err(e) => if e is .Closed { break },
+        }
+        dispatch_due(mut plan, timer.elapsed_ms(), jobs)
+    }
+    release_jobs_sink(move jobs)
+    release_signals(move feed)
+}
+
+@derive(sql.Row) pub struct Due { id: str, interval_sec: i64 }

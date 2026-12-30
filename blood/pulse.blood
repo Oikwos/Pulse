@@ -1,45 +1,63 @@
 namespace pulse
 
-@derive(sql.Row) pub struct Due { id: str, interval_sec: i64 }
-
 fn release_feed(move f: std.sync.Channel<Signal>) needs { std.sys.Net } {
     std.sync.Channel.close_drain(move f) { move s =>
         if move s is Signal.Join { fd } { std.sys.Net.close_quiet(move fd) }
     }
 }
 
-fn release_queue(move q: std.sync.Channel<str>) { std.sync.Channel.release(move q) }
+fn release_orders(move q: std.sync.Channel<Order>) { std.sync.Channel.release(move q) }
 
-/// Envoie aux travailleurs les moniteurs arrivés à échéance, une fois par seconde.
-/// ponytail: relit la table à chaque tour ; index en mémoire si des milliers de moniteurs.
-fn schedule_due(jobs: std.sync.Sink<str>) needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { sql.Error, std.tasks.Cancelled } {
-    let next: Map<str, u64> = Map.new()
-    let timer = std.time.Timer.start()
-    let first = true
+fn release_queue(move q: std.sync.Channel<Job>) { std.sync.Channel.release(move q) }
+
+fn release_order_sink(move s: std.sync.Sink<Order>) { std.sync.Sink.release(move s) }
+
+fn work(queue: std.sync.Channel<Job>, move orders: std.sync.Sink<Order>) needs { sql.Db, http.Client, std.sys.Net, http.HostLookup, std.sys.Clock, std.sys.Stdio } {
     while true {
-        let now = timer.elapsed_ms() / 1000
-        for m in sql.query_as<Due>("SELECT id, interval_sec FROM monitors WHERE active = 1", [])? {
-            let every = std.num.max(m.interval_sec, 1).to_u64()
-            let due = next.lookup(m.id)
-            // Au démarrage, les premiers passages sont étalés sur l'intervalle.
-            if due.is_none() && first {
-                next.insert(m.id.clone(), now + next.len() % every)
-            } else if (due ?? now) <= now {
-                let _ = jobs.try_send(m.id.clone())
-                next.insert(m.id.clone(), now + every)
+        let .Ok(job) = try queue.recv() else { break }
+        try {
+            match move job {
+                .Probe { id, epoch, attempt } => probe(id, epoch, attempt, orders)?,
+                .Alert { id, status, msg, ping } => if find_monitor(id)? is .Some(m) { dispatch(m, status, msg, ping)? },
             }
-        }
-        first = false
-        std.tasks.sleep(std.time.seconds(1))?
+        } catch { _ => std.sys.Stdio.eprintln("verification: echec interne") }
+    }
+    release_order_sink(move orders)
+}
+
+/// Huit travailleurs ; `all` n'accepte que huit branches, d'où les équipes.
+fn crew(queue: std.sync.Channel<Job>, orders: std.sync.Channel<Order>) needs { sql.Db, http.Client, std.sys.Net, http.HostLookup, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let _ = all {
+        work(queue, orders.sink()),
+        work(queue, orders.sink()),
+        work(queue, orders.sink()),
+        work(queue, orders.sink()),
+        work(queue, orders.sink()),
+        work(queue, orders.sink()),
+        work(queue, orders.sink()),
+        work(queue, orders.sink()),
     }
 }
 
-fn work(queue: std.sync.Channel<str>, move feed: std.sync.Sink<Signal>) needs { sql.Db, http.Client, std.sys.Net, http.HostLookup, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
-    while true {
-        let .Ok(id) = try queue.recv() else { break }
-        try { run_check(id, feed)? } catch { e => std.sys.Stdio.eprintln("verification: echec interne") }
+/// 128 travailleurs : chaque vérification bloque son fil jusqu'à sa réponse.
+fn squad(queue: std.sync.Channel<Job>, orders: std.sync.Channel<Order>) needs { sql.Db, http.Client, std.sys.Net, http.HostLookup, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let _ = all {
+        crew(queue, orders),
+        crew(queue, orders),
+        crew(queue, orders),
+        crew(queue, orders),
+        crew(queue, orders),
+        crew(queue, orders),
+        crew(queue, orders),
+        crew(queue, orders),
     }
-    release_signals(move feed)
+}
+
+fn pool(queue: std.sync.Channel<Job>, orders: std.sync.Channel<Order>) needs { sql.Db, http.Client, std.sys.Net, http.HostLookup, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let _ = all {
+        squad(queue, orders),
+        squad(queue, orders),
+    }
 }
 
 pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error } {
@@ -48,25 +66,22 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error } {
         let addr = std.sys.Env.var("PULSE_ADDR") ?? "0.0.0.0:3939"
         let listen = std.sys.SocketAddr.parse(addr) ?? std.sys.SocketAddr.unspecified(3939)
         let transport = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
-        let queue: std.sync.Channel<str> = std.sync.Channel.new(0)
+        let queue: std.sync.Channel<Job> = std.sync.Channel.new(0)
         defer release_queue(move queue)
+        let orders: std.sync.Channel<Order> = std.sync.Channel.new(0)
+        defer release_orders(move orders)
         let feed: std.sync.Channel<Signal> = std.sync.Channel.new(0)
         defer release_feed(move feed)
-        provide { sql.sqlite.Open(path.clone(), .{}), http.DnsLookup, tls.Tls = tls.Unaudited, http.ClientFetch(transport), App.Pulse(queue.sink()), App.Live(feed.sink()), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+        provide { sql.sqlite.Open(path.clone(), .{}), http.DnsLookup, tls.Tls = tls.Unaudited, http.ClientFetch(transport), App.Pulse(orders.sink()), App.Live(feed.sink()), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
             sql.exec_script(SCHEMA)?
             let listener = std.sys.Net.listen(listen, std.sys.ListenOptions {})?
             std.sys.Stdio.eprintln("Pulse listening on $addr")
-            let jobs = queue.sink()
-            defer release_jobs(move jobs)
             defer std.sys.Net.close_quiet(move listener)
             let _ = all {
                 http.serve_exchange_on(listener, http.ServeOptions {})?,
                 broadcast(feed),
-                try { schedule_due(jobs)? } catch { e => std.sys.Stdio.eprintln("planificateur arrêté") },
-                work(queue, feed.sink()),
-                work(queue, feed.sink()),
-                work(queue, feed.sink()),
-                work(queue, feed.sink()),
+                planner(orders, queue.sink(), feed.sink()),
+                pool(queue, orders),
             }
         }
     }

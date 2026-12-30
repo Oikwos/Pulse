@@ -2,62 +2,156 @@ namespace pulse
 
 pub struct Outcome { pub up: bool, pub msg: str }
 
-fn ms(secs: i64) -> u64 { std.num.max(secs, 1).to_u64() * 1000 }
+/// URL telle que reqwest l'affiche : un chemin vide devient `/`.
+fn shown(url: str) -> str {
+    let parts = url.split("://")
+    if parts.len() < 2 { return url.clone() }
+    if parts[1].contains("/") { url.clone() } else { "$url/" }
+}
 
-fn check_http(m: Monitor) -> Outcome needs { http.Client } {
-    let .Some(url) = m.url else { return Outcome { up: false, msg: "missing url" } }
-    let method = match m.method ?? "GET" {
-        "POST" => http.Method.Post
-        "PUT" => http.Method.Put
-        "PATCH" => http.Method.Patch
-        "DELETE" => http.Method.Delete
-        "HEAD" => http.Method.Head
-        _ => http.Method.Get
+/// Résout un en-tête `Location` par rapport à l'URL courante.
+fn join(base: str, loc: str) -> str {
+    if loc.contains("://") { return loc.clone() }
+    let halves = shown(base).split("://")
+    let scheme = halves[0].clone()
+    if loc.starts_with("//") { return "$scheme:$loc" }
+    let pieces = halves[1].split("?")[0].split("/")
+    let host = pieces[0].clone()
+    if loc.starts_with("/") { return "$scheme://$host$loc" }
+    let out = "$scheme://$host"
+    for k in 1..(std.num.max(pieces.len(), 1) - 1) {
+        out.push("/")
+        out.push(pieces[k])
     }
-    let t = ms(m.timeout_sec)
-    let req = http.ClientRequest.new(method, url)
-        .with_timeout(http.ClientTimeout { connect_ms: t, headers_ms: t, total_ms: t, idle_ms: t })
-    if m.body is .Some(body) { req = req.with_text_body(body) }
-    let redirects = std.num.clamp(m.max_redirects, 0, 50).to_u64()
-    try {
-        let resp = http.execute_with_redirects(req, http.RedirectConfig { max_redirects: redirects.to_u32() })?
-        let code = resp.status.to_u64()
-        if m.kind == "keyword" {
-            let text = resp.text()?
-            let kw = m.keyword ?? ""
-            if text.contains(kw) {
-                Outcome { up: true, msg: "$code OK, keyword found" }
-            } else {
-                Outcome { up: false, msg: "keyword '$kw' not found" }
-            }
+    "$out/$loc"
+}
+
+/// Texte d'erreur au format de reqwest ; les messages système sont ceux de Linux.
+fn failure(url: str, kind: http.RequestError) -> str {
+    let why = "$kind"
+    let at = shown(url)
+    match kind {
+        .Timeout { .. } => "error sending request for url ($at): operation timed out",
+        .Dns { .. } => "error sending request for url ($at): error trying to connect: dns error: failed to lookup address information: Name or service not known",
+        .Connect { detail } => "error sending request for url ($at): error trying to connect: tcp connect error: ${os_text(detail)}",
+        .InvalidUrl { .. } => if !url.contains("://") {
+            "builder error: relative URL without a base"
+        } else if url.starts_with("http://") || url.starts_with("https://") {
+            "builder error for url ($at): invalid URL"
         } else {
-            let expected = if m.expected_status is .Some(e) { e.to_u64() } else { 200u64 }
-            let ok = code == expected || (m.expected_status.is_none() && code >= 200 && code < 300)
-            if ok { Outcome { up: true, msg: "$code OK" } } else { Outcome { up: false, msg: "expected $expected, got $code" } }
-        }
-    } catch {
-        http.ClientError.Request { kind, .. } => Outcome { up: false, msg: "$kind" }
-        http.ClientError.Response { status, .. } => Outcome { up: false, msg: "bad response ($status)" }
+            "builder error for url ($at): URL scheme is not allowed"
+        },
+        _ => "error sending request for url ($at): $why",
     }
 }
 
+fn os_text(detail: str) -> str {
+    if detail.contains("refused") { "Connection refused (os error 111)" }
+    else if detail.contains("unreachable") { "Network is unreachable (os error 101)" }
+    else if detail.contains("reset") { "Connection reset by peer (os error 104)" }
+    else { detail.clone() }
+}
+
+fn http_method(name: str) -> http.Method {
+    match name {
+        "POST" => http.Method.Post,
+        "PUT" => http.Method.Put,
+        "PATCH" => http.Method.Patch,
+        "DELETE" => http.Method.Delete,
+        "HEAD" => http.Method.Head,
+        "OPTIONS" => http.Method.Options,
+        "TRACE" => http.Method.Trace,
+        "CONNECT" => http.Method.Connect,
+        _ => http.Method.Get,
+    }
+}
+
+/// Comme le client Rust : au plus 9 redirections (`Policy::limited(10)`), `Referer` ajouté,
+/// 301/302/303 repassent en GET sans corps.
+/// ponytail: la bibliothèque n'envoie que les méthodes standard ; une autre devient GET.
+fn check_http(m: Monitor) -> Outcome needs { http.Client, std.sys.Clock } {
+    let .Some(first) = m.url else { return Outcome { up: false, msg: "missing url" } }
+    let url = first.clone()
+    let referer: Option<str> = .None
+    let method = http_method(m.method ?? "GET")
+    let keep_body = true
+    let limit = millis(m.timeout_sec)
+    let timer = std.time.Timer.start()
+    let followed: u64 = 0
+    while true {
+        if timer.elapsed_ms() >= limit { return Outcome { up: false, msg: failure(url, http.RequestError.Timeout { phase: http.TimeoutPhase.Total }) } }
+        let t = limit - timer.elapsed_ms()
+        let req = http.ClientRequest.new(method, url.clone())
+            .with_timeout(http.ClientTimeout { connect_ms: t, headers_ms: t, total_ms: t, idle_ms: t })
+        if keep_body {
+            if m.body is .Some(body) { req = req.with_text_body(body) }
+        }
+        if referer is .Some(r) {
+            req = req.with_header("referer", r.clone()) catch { _ => return Outcome { up: false, msg: "invalid referer" } }
+        }
+        try {
+            let resp = http.Client.execute(req)?
+            let code = resp.status.to_u64()
+            let moved = code == 301 || code == 302 || code == 303 || code == 307 || code == 308
+            if moved && resp.headers.get("location") is .Some(loc) {
+                if followed >= 9 { return Outcome { up: false, msg: "error following redirect for url (${shown(url)}): too many redirects" } }
+                followed += 1
+                referer = .Some(shown(url))
+                url = join(url, loc)
+                if code <= 303 {
+                    keep_body = false
+                    if method != .Head { method = .Get }
+                }
+                continue
+            }
+            if m.kind == "keyword" {
+                let text = resp.text()?
+                let kw = m.keyword ?? ""
+                if text.contains(kw) { return Outcome { up: true, msg: "$code OK, keyword found" } }
+                return Outcome { up: false, msg: "keyword '$kw' not found" }
+            }
+            // `as u16` côté Rust : la valeur attendue est tronquée
+            let expected = if m.expected_status is .Some(e) { ((e % 65536 + 65536) % 65536).to_u64() } else { 200u64 }
+            let ok = code == expected || (m.expected_status.is_none() && code >= 200 && code < 300)
+            return if ok { Outcome { up: true, msg: "$code OK" } } else { Outcome { up: false, msg: "expected $expected, got $code" } }
+        } catch {
+            http.ClientError.Request { kind, .. } => return Outcome { up: false, msg: failure(url, kind) }
+            http.ClientError.Response { status, .. } => return Outcome { up: false, msg: "bad response ($status)" }
+        }
+    }
+    Outcome { up: false, msg: "unreachable" }
+}
+
+/// IPv4 d'abord et seules s'il y en a, comme `lookup_ip` de trust-dns.
 fn resolve(host: str) -> Vec<str> needs { http.HostLookup } {
     if (try std.sys.IpAddr.parse(host)) is .Ok(_) { return [host.clone()] }
-    http.HostLookup.resolve(host) catch { _ => [] }
+    let all = http.HostLookup.resolve(host) catch { _ => [] }
+    let v4: Vec<str> = []
+    for ip in all {
+        if !ip.contains(":") { v4.push(ip.clone()) }
+    }
+    if v4.len() > 0 { v4 } else { all }
 }
 
 fn check_tcp(m: Monitor, port: i64, ok_msg: str) -> Outcome needs { std.sys.Net, http.HostLookup } {
     let .Some(host) = m.hostname else { return Outcome { up: false, msg: "missing hostname" } }
+    if port < 0 || port > 65535 { return Outcome { up: false, msg: "invalid port value" } }
     let ips = resolve(host)
-    let last = "no records"
-    let limit = std.os.Timespec { sec: std.num.max(m.timeout_sec, 1), nsec: 0 }
+    let last = "failed to lookup address information: Name or service not known"
+    let limit = std.os.Timespec { sec: std.num.clamp(m.timeout_sec, 1, 315360000), nsec: 0 }
     for ip in ips {
         let .Ok(addr) = try std.sys.SocketAddr.parse_ip(ip, port.to_u16()) else { continue }
         try {
             let fd = std.sys.Net.connect(addr, .Some(limit))?
             std.sys.Net.close_quiet(move fd)
             return Outcome { up: true, msg: ok_msg.clone() }
-        } catch { e => last = "$e" }
+        } catch {
+            e => {
+                let why = "$e"
+                let text = std.text.ascii_lower_str(why)
+                last = if text.contains("timed out") || text.contains("timeout") { "timeout" } else { os_text(text) }
+            }
+        }
     }
     Outcome { up: false, msg: last }
 }
@@ -65,12 +159,15 @@ fn check_tcp(m: Monitor, port: i64, ok_msg: str) -> Outcome needs { std.sys.Net,
 fn check_dns(m: Monitor) -> Outcome needs { http.HostLookup } {
     let .Some(host) = m.hostname else { return Outcome { up: false, msg: "missing hostname" } }
     let ips = resolve(host)
-    if ips.len() == 0 { return Outcome { up: false, msg: "no records" } }
+    if ips.len() == 0 {
+        let dotted = if host.ends_with(".") { host.clone() } else { "$host." }
+        return Outcome { up: false, msg: "no record found for Query { name: Name(\"$dotted\"), query_type: AAAA, query_class: IN }" }
+    }
     let list = std.text.join(ips, ", ")
     Outcome { up: true, msg: "resolved: $list" }
 }
 
-pub fn check(m: Monitor) -> Outcome needs { http.Client, std.sys.Net, http.HostLookup } {
+pub fn check(m: Monitor) -> Outcome needs { http.Client, std.sys.Net, http.HostLookup, std.sys.Clock } {
     match m.kind {
         "http" | "keyword" | "json" => check_http(m)
         "tcp" => if m.port is .Some(p) { check_tcp(m, p, "TCP connect OK") } else { Outcome { up: false, msg: "missing port" } }
@@ -80,32 +177,35 @@ pub fn check(m: Monitor) -> Outcome needs { http.Client, std.sys.Net, http.HostL
     }
 }
 
-/// Vérifie un moniteur, enregistre le battement et alerte sur changement d'état.
-/// ponytail: les essais répétés occupent un travailleur ; file de reprises si ça sature.
-pub fn run_check(id: str, feed: std.sync.Sink<Signal>) needs { sql.Db, http.Client, std.sys.Net, http.HostLookup, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, std.tasks.Cancelled } {
+/// Une tentative : le planificateur gère les reprises et enregistre le résultat.
+pub fn probe(id: str, epoch: u64, attempt: i64, orders: std.sync.Sink<Order>) needs { sql.Db, http.Client, std.sys.Net, http.HostLookup, std.sys.Clock } fails { sql.Error } {
     let .Some(m) = find_monitor(id)? else { return }
-    let attempts = std.num.max(m.retries, 0) + 1
+    if epoch != 0 && !m.active { return }
     let timer = std.time.Timer.start()
     let result = check(m)
-    let ping = timer.elapsed_ms()
-    let attempt: i64 = 1
-    while !result.up && attempt < attempts {
-        std.tasks.sleep(std.time.seconds(std.num.max(m.retry_interval_sec, 1)))?
-        timer = std.time.Timer.start()
-        result = check(m)
-        ping = timer.elapsed_ms()
-        attempt += 1
-    }
-    let up = if m.upside_down { !result.up } else { result.up }
+    let _ = orders.try_send(Order.Done {
+        id: id.clone(), epoch, attempt,
+        up: result.up, msg: result.msg.clone(), ping: timer.elapsed_ms().to_i64(),
+        attempts: std.num.clamp(m.retries, 0, 1000000) + 1, retry: m.retry_interval_sec, every: m.interval_sec,
+    })
+}
+
+/// Enregistre le battement, le diffuse, et demande l'alerte sur changement d'état.
+pub fn record(id: str, reached: bool, msg: str, ping: i64, jobs: std.sync.Sink<Job>, feed: std.sync.Sink<Signal>) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Net } fails { sql.Error } {
+    let .Some(m) = find_monitor(id)? else { return }
+    let up = if m.upside_down { !reached } else { reached }
     let status = if up { UP } else { DOWN }
     let prev = sql.query_opt<PrevStatus>("SELECT status FROM heartbeats WHERE monitor_id = ? ORDER BY time DESC LIMIT 1", [sql.text(id)])?
     let important = if prev is .Some(p) { p.status != status } else { true }
-    let hb = Heartbeat { id: new_id(), monitor_id: id.clone(), status, msg: .Some(result.msg.clone()), ping_ms: .Some(ping.to_i64()), important, time: now() }
+    let stored = now()
+    let hb = Heartbeat { id: new_id(), monitor_id: id.clone(), status, msg: .Some(msg.clone()), ping_ms: .Some(ping), important, time: stored.replace("+00:00", "Z") }
     let _ = sql.exec("INSERT INTO heartbeats (id, monitor_id, status, msg, ping_ms, important, time) VALUES (?,?,?,?,?,?,?)",
-        [sql.text(hb.id), sql.text(id), sql.int(status), sql.text(result.msg), sql.int(ping.to_i64()), sql.bool(important), sql.text(hb.time)])?
+        [sql.text(hb.id), sql.text(id), sql.int(status), sql.text(msg), sql.int(ping), sql.bool(important), sql.text(stored)])?
     let json = std.json.encode(hb)
     emit(feed, Signal.Beat { text: "{\"type\":\"heartbeat\",\"data\":$json}" })
-    if important { dispatch(m, status, result.msg, hb.ping_ms)? }
+    if important {
+        let _ = jobs.try_send(Job.Alert { id: id.clone(), status, msg: msg.clone(), ping: .Some(ping) })
+    }
 }
 
 @derive(sql.Row)
