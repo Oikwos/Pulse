@@ -1,0 +1,112 @@
+namespace pulse
+
+pub struct Outcome { pub up: bool, pub msg: str }
+
+fn ms(secs: i64) -> u64 { std.num.max(secs, 1).to_u64() * 1000 }
+
+fn check_http(m: Monitor) -> Outcome needs { http.Client } {
+    let .Some(url) = m.url else { return Outcome { up: false, msg: "missing url" } }
+    let method = match m.method ?? "GET" {
+        "POST" => http.Method.Post
+        "PUT" => http.Method.Put
+        "PATCH" => http.Method.Patch
+        "DELETE" => http.Method.Delete
+        "HEAD" => http.Method.Head
+        _ => http.Method.Get
+    }
+    let t = ms(m.timeout_sec)
+    let req = http.ClientRequest.new(method, url)
+        .with_timeout(http.ClientTimeout { connect_ms: t, headers_ms: t, total_ms: t, idle_ms: t })
+    if m.body is .Some(body) { req = req.with_text_body(body) }
+    let redirects = std.num.clamp(m.max_redirects, 0, 50).to_u64()
+    try {
+        let resp = http.execute_with_redirects(req, http.RedirectConfig { max_redirects: redirects.to_u32() })?
+        let code = resp.status.to_u64()
+        if m.kind == "keyword" {
+            let text = resp.text()?
+            let kw = m.keyword ?? ""
+            if text.contains(kw) {
+                Outcome { up: true, msg: "$code OK, keyword found" }
+            } else {
+                Outcome { up: false, msg: "keyword '$kw' not found" }
+            }
+        } else {
+            let expected = if m.expected_status is .Some(e) { e.to_u64() } else { 200u64 }
+            let ok = code == expected || (m.expected_status.is_none() && code >= 200 && code < 300)
+            if ok { Outcome { up: true, msg: "$code OK" } } else { Outcome { up: false, msg: "expected $expected, got $code" } }
+        }
+    } catch {
+        http.ClientError.Request { kind, .. } => Outcome { up: false, msg: "$kind" }
+        http.ClientError.Response { status, .. } => Outcome { up: false, msg: "bad response ($status)" }
+    }
+}
+
+fn resolve(host: str) -> Vec<str> needs { http.HostLookup } {
+    if (try std.sys.IpAddr.parse(host)) is .Ok(_) { return [host.clone()] }
+    http.HostLookup.resolve(host) catch { _ => [] }
+}
+
+fn check_tcp(m: Monitor, port: i64, ok_msg: str) -> Outcome needs { std.sys.Net, http.HostLookup } {
+    let .Some(host) = m.hostname else { return Outcome { up: false, msg: "missing hostname" } }
+    let ips = resolve(host)
+    let last = "no records"
+    let limit = std.os.Timespec { sec: std.num.max(m.timeout_sec, 1), nsec: 0 }
+    for ip in ips {
+        let .Ok(addr) = try std.sys.SocketAddr.parse_ip(ip, port.to_u16()) else { continue }
+        try {
+            let fd = std.sys.Net.connect(addr, .Some(limit))?
+            std.sys.Net.close_quiet(move fd)
+            return Outcome { up: true, msg: ok_msg.clone() }
+        } catch { e => last = "$e" }
+    }
+    Outcome { up: false, msg: last }
+}
+
+fn check_dns(m: Monitor) -> Outcome needs { http.HostLookup } {
+    let .Some(host) = m.hostname else { return Outcome { up: false, msg: "missing hostname" } }
+    let ips = resolve(host)
+    if ips.len() == 0 { return Outcome { up: false, msg: "no records" } }
+    let list = std.text.join(ips, ", ")
+    Outcome { up: true, msg: "resolved: $list" }
+}
+
+pub fn check(m: Monitor) -> Outcome needs { http.Client, std.sys.Net, http.HostLookup } {
+    match m.kind {
+        "http" | "keyword" | "json" => check_http(m)
+        "tcp" => if m.port is .Some(p) { check_tcp(m, p, "TCP connect OK") } else { Outcome { up: false, msg: "missing port" } }
+        "ping" => check_tcp(m, m.port ?? 80, "host reachable")
+        "dns" => check_dns(m)
+        _ => Outcome { up: false, msg: "unknown monitor type" }
+    }
+}
+
+/// Vérifie un moniteur, enregistre le battement et alerte sur changement d'état.
+/// ponytail: les essais répétés occupent un travailleur ; file de reprises si ça sature.
+pub fn run_check(id: str, feed: std.sync.Sink<Signal>) needs { sql.Db, http.Client, std.sys.Net, http.HostLookup, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, std.tasks.Cancelled } {
+    let .Some(m) = find_monitor(id)? else { return }
+    let attempts = std.num.max(m.retries, 0) + 1
+    let timer = std.time.Timer.start()
+    let result = check(m)
+    let ping = timer.elapsed_ms()
+    let attempt: i64 = 1
+    while !result.up && attempt < attempts {
+        std.tasks.sleep(std.time.seconds(std.num.max(m.retry_interval_sec, 1)))?
+        timer = std.time.Timer.start()
+        result = check(m)
+        ping = timer.elapsed_ms()
+        attempt += 1
+    }
+    let up = if m.upside_down { !result.up } else { result.up }
+    let status = if up { UP } else { DOWN }
+    let prev = sql.query_opt<PrevStatus>("SELECT status FROM heartbeats WHERE monitor_id = ? ORDER BY time DESC LIMIT 1", [sql.text(id)])?
+    let important = if prev is .Some(p) { p.status != status } else { true }
+    let hb = Heartbeat { id: new_id(), monitor_id: id.clone(), status, msg: .Some(result.msg.clone()), ping_ms: .Some(ping.to_i64()), important, time: now() }
+    let _ = sql.exec("INSERT INTO heartbeats (id, monitor_id, status, msg, ping_ms, important, time) VALUES (?,?,?,?,?,?,?)",
+        [sql.text(hb.id), sql.text(id), sql.int(status), sql.text(result.msg), sql.int(ping.to_i64()), sql.bool(important), sql.text(hb.time)])?
+    let json = std.json.encode(hb)
+    emit(feed, Signal.Beat { text: "{\"type\":\"heartbeat\",\"data\":$json}" })
+    if important { dispatch(m, status, result.msg, hb.ping_ms)? }
+}
+
+@derive(sql.Row)
+pub struct PrevStatus { status: i64 }

@@ -1,0 +1,106 @@
+namespace pulse
+
+@derive(sql.Row)
+pub struct Channel { kind: str, config: str }
+
+@derive(std.Json)
+pub struct ChannelConfig {
+    pub url: Option<str>,
+    pub webhook_url: Option<str>,
+    pub bot_token: Option<str>,
+    pub chat_id: Option<str>,
+    pub use_embed: Option<bool>,
+    pub content: Option<str>,
+    pub username: Option<str>,
+    pub avatar_url: Option<str>,
+}
+
+@derive(std.Json)
+pub struct Field { pub name: str, pub value: str, pub inline: bool }
+
+@derive(std.Json)
+pub struct Embed { pub title: str, pub color: i64, pub fields: Vec<Field>, pub timestamp: str }
+
+@derive(std.Json)
+pub struct DiscordPayload {
+    @std.Json(omit_empty)
+    pub content: Option<str>,
+    @std.Json(omit_empty)
+    pub username: Option<str>,
+    @std.Json(omit_empty)
+    pub avatar_url: Option<str>,
+    @std.Json(omit_empty)
+    pub embeds: Vec<Embed>,
+}
+
+@derive(std.Json)
+pub struct WebhookPayload { pub monitor: str, pub status: str, pub msg: str }
+
+@derive(std.Json)
+pub struct SlackPayload { pub text: str }
+
+@derive(std.Json)
+pub struct TelegramPayload { pub chat_id: str, pub text: str }
+
+pub const COLOR_UP: i64 = 0x2ECC71
+pub const COLOR_DOWN: i64 = 0xE74C3C
+
+pub fn build_embed(m: Monitor, status: i64, msg: str, ping_ms: Option<i64>, time: str) -> Embed {
+    let up = status == UP
+    let title = if up { "✅ Your service ${m.name} is up! ✅" } else { "❌ Your service ${m.name} went down. ❌" }
+    let fields: Vec<Field> = [Field { name: "Service Name", value: m.name.clone(), inline: true }]
+    if m.url is .Some(u) {
+        fields.push(Field { name: "Service URL", value: u.clone(), inline: true })
+    } else if m.hostname is .Some(h) {
+        let loc = if m.port is .Some(p) { "$h:$p" } else { h.clone() }
+        fields.push(Field { name: "Service URL", value: loc, inline: true })
+    }
+    fields.push(Field { name: "Time (UTC)", value: time.clone(), inline: false })
+    if up {
+        if ping_ms is .Some(p) { fields.push(Field { name: "Ping", value: "$p ms", inline: true }) }
+    } else if msg.len() > 0 {
+        fields.push(Field { name: "Error", value: msg.clone(), inline: false })
+    }
+    Embed { title, color: if up { COLOR_UP } else { COLOR_DOWN }, fields, timestamp: time.clone() }
+}
+
+fn post_json(url: str, body: str) needs { http.Client, std.sys.Stdio } {
+    let req = http.ClientRequest.new(.Post, url).with_json_body(body)
+    try {
+        let _ = http.Client.execute(req)?.filter_status_ok()?
+    } catch { _ => std.sys.Stdio.eprintln("notification: envoi refuse ou impossible") }
+}
+
+/// Envoie l'alerte à chaque canal actif attaché au moniteur.
+pub fn dispatch(m: Monitor, status: i64, msg: str, ping_ms: Option<i64>) needs { sql.Db, http.Client, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    let .Some(raw) = m.notification_ids else { return }
+    let ids = std.json.decode<Vec<str>>(raw) ?? []
+    let state = if status == UP { "UP" } else { "DOWN" }
+    let text = "[Pulse] ${m.name} is $state - $msg"
+    for id in ids {
+        let found = sql.query_opt<Channel>("SELECT type AS kind, config FROM notifications WHERE id = ? AND active = 1", [sql.text(id)])?
+        let .Some(channel) = found else { continue }
+        let .Ok(cfg) = try std.json.decode<ChannelConfig>(channel.config) else { continue }
+        match channel.kind {
+            "webhook" => if cfg.url is .Some(url) {
+                post_json(url, std.json.encode(WebhookPayload { monitor: m.name.clone(), status: state.clone(), msg: msg.clone() }))
+            }
+            "slack" => if cfg.webhook_url is .Some(url) {
+                post_json(url, std.json.encode(SlackPayload { text: text.clone() }))
+            }
+            "telegram" => if cfg.bot_token is .Some(token) {
+                if cfg.chat_id is .Some(chat_id) {
+                    post_json("https://api.telegram.org/bot$token/sendMessage", std.json.encode(TelegramPayload { chat_id: chat_id.clone(), text: text.clone() }))
+                }
+            }
+            "discord" => if cfg.webhook_url is .Some(url) {
+                let use_embed = cfg.use_embed ?? true
+                let content: Option<str> = if cfg.content is .Some(c) { Option.Some(c.clone()) } else if use_embed { Option.None } else { Option.Some(text.clone()) }
+                let embeds: Vec<Embed> = []
+                if use_embed { embeds.push(build_embed(m, status, msg, ping_ms, now())) }
+                post_json(url, std.json.encode(DiscordPayload { content, username: cfg.username.clone(), avatar_url: cfg.avatar_url.clone(), embeds }))
+            }
+            _ => std.sys.Stdio.eprintln("notification: type inconnu ${channel.kind}")
+        }
+    }
+}

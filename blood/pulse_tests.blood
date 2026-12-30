@@ -1,0 +1,41 @@
+namespace pulse
+
+fn sample(url: Option<str>, hostname: Option<str>) -> Monitor fails { std.json.Bad } {
+    let input = std.json.decode<Monitor>(r#"{"id":"m1","name":"OxaDash","type":"http","interval_sec":60,"retries":0,"retry_interval_sec":60,"timeout_sec":30,"active":true,"upside_down":false,"max_redirects":10,"created_at":""}"#)?
+    input.url = url.clone()
+    input.hostname = hostname.clone()
+    input
+}
+
+fn has(e: Embed, name: str, value: str) -> bool {
+    for f in e.fields { if f.name == name && f.value == value { return true } }
+    false
+}
+
+test "alerte de panne : erreur, rouge, pas de ping" {
+    let e = build_embed(sample(.Some("https://oxadash.fr/"), .None)?, DOWN, "502", .Some(120), "t")
+    assert e.color == COLOR_DOWN
+    assert e.title.contains("went down")
+    assert has(e, "Service URL", "https://oxadash.fr/")
+    assert has(e, "Error", "502")
+    assert !has(e, "Ping", "120 ms")
+}
+
+test "alerte de retour : ping, vert" {
+    let e = build_embed(sample(.Some("https://oxadash.fr/"), .None)?, UP, "200 OK", .Some(1344), "t")
+    assert e.color == COLOR_UP
+    assert has(e, "Ping", "1344 ms")
+    assert !has(e, "Error", "200 OK")
+}
+
+test "sans url : hote et port" {
+    let m = sample(.None, .Some("db.internal"))?
+    m.port = .Some(5432)
+    assert has(build_embed(m, DOWN, "refused", .None, "t"), "Service URL", "db.internal:5432")
+}
+
+test "saisie : champs absents et renommage de type" {
+    let m = std.json.decode<MonitorInput>(r#"{"name":"a","type":"http"}"#)?
+    assert m.kind == "http"
+    assert m.interval_sec.is_none()
+}

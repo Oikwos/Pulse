@@ -1,0 +1,78 @@
+namespace pulse
+
+pub enum Signal {
+    Join { fd: std.os.Fd },
+    Beat { text: str },
+}
+
+/// Seul propriétaire des connexions WebSocket : il les reçoit et leur diffuse les battements.
+/// ponytail: les messages du client (ping, fermeture) ne sont pas lus ; un client parti est
+/// retiré au premier envoi qui échoue.
+pub fn broadcast(feed: std.sync.Channel<Signal>) needs { std.sys.Net } {
+    let clients: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    while true {
+        let .Ok(signal) = try feed.recv() else { break }
+        match move signal {
+            Signal.Join { fd } => clients.push_linear(move fd),
+            Signal.Beat { text } => {
+                let frame = http.ws_encode_frame(true, 1, std.bytes.of_str(text).view_of(), .None)
+                let kept: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+                for fd in move clients {
+                    if (try std.sys.Net.send(fd, frame.view_of())) is .Ok(_) {
+                        kept.push_linear(move fd)
+                    } else {
+                        std.sys.Net.close_quiet(move fd)
+                    }
+                }
+                clients = move kept
+            }
+        }
+    }
+    for fd in move clients { std.sys.Net.close_quiet(move fd) }
+}
+
+fn release_signals(move s: std.sync.Sink<Signal>) { std.sync.Sink.release(move s) }
+
+/// L'API, plus la montée en WebSocket sur `/ws`.
+pub layer App.Live(move feed: std.sync.Sink<Signal>): http.Exchange needs { http.App, std.sys.Net } {
+    let sink: std.sync.Sink<Signal> = move feed
+    defer release_signals(move sink)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if req.route_id != SOCKET { return http.Outcome.Reply(http.App.handle(mut req)) }
+        let .Some(key) = req.header("Sec-WebSocket-Key") else { return http.Outcome.Reply(http.Response.status(400)) }
+        let head = http.ResponseHead.new(101)
+        let _ = try head.headers.set("Upgrade", "websocket")
+        let _ = try head.headers.set("Connection", "Upgrade")
+        let _ = try head.headers.set("Sec-WebSocket-Accept", http.websocket_accept_key(key))
+        http.Outcome.Upgrade { head: move head }
+    }
+
+    fn on_upgrade(_meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        let (fd, _) = detached.into_fd()
+        emit(sink, Signal.Join { fd: move fd })
+        Option.None
+    }
+}
+
+fn discard(move s: Signal) needs { std.sys.Net } {
+    match move s {
+        Signal.Join { fd } => std.sys.Net.close_quiet(move fd),
+        Signal.Beat { .. } => (),
+    }
+}
+
+/// Un envoi refusé (canal fermé) rend le signal : il faut le consommer.
+fn emit(sink: std.sync.Sink<Signal>, move s: Signal) needs { std.sys.Net } {
+    match move sink.send(move s) {
+        .Ok(_) => (),
+        .Err(e) => match move e {
+            std.sync.SendError.Closed { item } => discard(move item),
+            std.sync.SendError.Full { item } => discard(move item),
+        }
+    }
+}

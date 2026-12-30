@@ -1,0 +1,6 @@
+*.exe
+*.pdb
+*.lib
+*.db
+*.db-wal
+*.db-shm

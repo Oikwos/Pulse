@@ -1,0 +1,66 @@
+namespace pulse
+
+@derive(sql.Row, std.Json)
+pub struct Monitor {
+    pub id: str,
+    pub name: str,
+    @std.Json(rename: "type")
+    pub kind: str,
+    pub url: Option<str>,
+    pub hostname: Option<str>,
+    pub port: Option<i64>,
+    pub interval_sec: i64,
+    pub retries: i64,
+    pub retry_interval_sec: i64,
+    pub timeout_sec: i64,
+    pub keyword: Option<str>,
+    pub expected_status: Option<i64>,
+    pub method: Option<str>,
+    pub headers: Option<str>,
+    pub body: Option<str>,
+    pub active: bool,
+    pub upside_down: bool,
+    pub max_redirects: i64,
+    pub notification_ids: Option<str>,
+    pub created_at: str,
+}
+
+pub const MONITOR_COLS: str = "id,name,type AS kind,url,hostname,port,interval_sec,retries,retry_interval_sec,timeout_sec,keyword,expected_status,method,headers,body,active,upside_down,max_redirects,notification_ids,created_at"
+
+@derive(std.Json)
+pub struct MonitorInput {
+    pub name: str,
+    @std.Json(rename: "type")
+    pub kind: str,
+    pub url: Option<str>,
+    pub hostname: Option<str>,
+    pub port: Option<i64>,
+    pub interval_sec: Option<i64>,
+    pub retries: Option<i64>,
+    pub retry_interval_sec: Option<i64>,
+    pub timeout_sec: Option<i64>,
+    pub keyword: Option<str>,
+    pub expected_status: Option<i64>,
+    pub method: Option<str>,
+    pub headers: Option<str>,
+    pub body: Option<str>,
+    pub active: Option<bool>,
+    pub upside_down: Option<bool>,
+    pub max_redirects: Option<i64>,
+    pub notification_ids: Option<str>,
+}
+
+@derive(sql.Row, std.Json)
+pub struct Heartbeat {
+    pub id: str,
+    pub monitor_id: str,
+    pub status: i64,
+    pub msg: Option<str>,
+    pub ping_ms: Option<i64>,
+    pub important: bool,
+    pub time: str,
+}
+
+pub const DOWN: i64 = 0
+pub const UP: i64 = 1
+pub const PENDING: i64 = 2
